@@ -269,10 +269,50 @@ The process runs in a container whose memory and CPU limits are set by the deplo
 
 The crawl tests run against local HTTP servers started by the test, with `allow_private_addresses = true`, except the test of that rule.
 
+## 7a. Deep search (step 3)
+
+`GET /search?q=<query>&mode=deep&lang=<...>` answers page 1 only; a later page is empty.
+
+```
+deep(query):
+  candidates = keyword search, the first `rerank.candidates` results after the per-host limit
+  for each candidate, in parallel, within rerank.fetch_timeout_ms:
+    skip the fetch if the cached robots.txt of its host disallows it
+    GET the page with the crawler's client and address policy
+    404 or 410: drop the candidate
+    page: passage = the window of rerank.passage_chars richest in the query's words
+    otherwise: passage = title and stored excerpt
+  POST rerank.url {model, query, documents: [title + passage], top_n}
+    within what remains of rerank.deadline_ms
+  results ordered by relevance_score; content = the 300-character window richest in the query's words
+  reranker failed or late: candidates in keyword order, with their passages
+```
+
+Without `rerank.url`, `mode=deep` answers as a keyword search.
+
+Configuration:
+
+```toml
+[rerank]
+# url = "https://<host>/v1/rerank"
+model = "rerank"
+# api_key_file = "/run/secrets/model-key"
+candidates = 20
+passage_chars = 1200
+fetch_timeout_ms = 2500
+deadline_ms = 4500
+```
+
+Metrics: `gwundernas_deep_searches_total`, `gwundernas_deep_search_seconds_total`, `gwundernas_live_fetches_total`, `gwundernas_live_fetch_failures_total`, `gwundernas_rerank_failures_total`.
+
+SearXNG reaches deep search as the engine `gwundernas-ai`, `disabled: true`, shortcut `gwai`, `paging: false`, timeout 5 s; a shortcut selects an engine also when it is disabled.
+
+Tests: `crawl::deep_search_orders_by_the_reranker`, `crawl::deep_search_drops_vanished_pages`, `crawl::deep_search_keeps_keyword_order_when_the_reranker_is_late`, `deep::passage_*`.
+
 ## 8. Order of work
 
 1. This pull request: the specification and the first version: seed, crawl, index, search, API, container image, CI. No language model, no live fetch, no site layer.
 2. Deployment in the owner's infrastructure repository, and SearXNG's engine `gwundernas`.
-3. Live fetch and reranking with a resident language model, for agents over MCP and an opt-in engine `gwundernas-ai`.
+3. Live fetch and reranking with a resident reranking model, for agents over MCP and an opt-in engine `gwundernas-ai` (section 7a). Query rewriting with a language model follows if reranked results need it.
 4. Own link graph ranking from `host_links`, and crawling of hosts it discovers.
 5. Site layer.
