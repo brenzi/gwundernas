@@ -1,4 +1,4 @@
-# gwundernas, an own search index: for people
+# gwundernas, an own search index: overview
 
 ## 1. Problem
 
