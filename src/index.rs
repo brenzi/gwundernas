@@ -39,6 +39,7 @@ pub struct Document {
 pub enum IndexOp {
     Put(Document),
     Delete(String),
+    DeleteHost(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -169,6 +170,10 @@ impl SearchIndex {
                 writer.delete_term(Term::from_field_text(self.fields.url, url));
                 Ok(())
             }
+            IndexOp::DeleteHost(host) => {
+                writer.delete_term(Term::from_field_text(self.fields.host, host));
+                Ok(())
+            }
         }
     }
 
@@ -205,8 +210,8 @@ impl SearchIndex {
         language: Option<Language>,
         page: usize,
     ) -> anyhow::Result<Vec<SearchResult>> {
-        let page = page.clamp(1, MAX_PAGE);
-        if text.trim().is_empty() {
+        let page = page.max(1);
+        if page > MAX_PAGE || text.trim().is_empty() {
             return Ok(Vec::new());
         }
         let searcher = self.reader.searcher();
@@ -527,6 +532,19 @@ mod tests {
             .unwrap();
         index.commit(&mut writer).unwrap();
         assert_eq!(index.documents(), 0);
+        let pages = [
+            document("https://a.org/1", "One", "one", Language::English, 0.1),
+            document("https://a.org/2", "Two", "two", Language::English, 0.1),
+            document("https://b.org/", "Three", "three", Language::English, 0.1),
+        ];
+        for page in pages {
+            index.apply(&writer, &IndexOp::Put(page)).unwrap();
+        }
+        index
+            .apply(&writer, &IndexOp::DeleteHost("a.org".into()))
+            .unwrap();
+        index.commit(&mut writer).unwrap();
+        assert_eq!(index.documents(), 1);
     }
 
     #[test]
@@ -540,6 +558,7 @@ mod tests {
         )]);
         assert_eq!(index.search("lake", None, 0).unwrap().len(), 1);
         assert!(index.search("lake", None, usize::MAX).unwrap().is_empty());
+        assert!(index.search("lake", None, MAX_PAGE + 1).unwrap().is_empty());
     }
 
     #[test]

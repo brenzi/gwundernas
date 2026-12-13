@@ -58,6 +58,7 @@ pub struct Counts {
 
 pub struct Store {
     connection: Mutex<Connection>,
+    reader: Mutex<Connection>,
 }
 
 macro_rules! sql_text_enum {
@@ -129,8 +130,14 @@ impl Store {
                PRIMARY KEY (source, target)
              );",
         )?;
+        let reader = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        reader.busy_timeout(std::time::Duration::from_secs(10))?;
         Ok(Store {
             connection: Mutex::new(connection),
+            reader: Mutex::new(reader),
         })
     }
 
@@ -417,7 +424,12 @@ impl Store {
     }
 
     pub fn counts(&self) -> anyhow::Result<Counts> {
-        self.with(|c| {
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| anyhow::anyhow!("state database reader lock poisoned"))?;
+        let c = &*reader;
+        {
             let group = |sql: &str| -> rusqlite::Result<HashMap<String, i64>> {
                 let mut select = c.prepare(sql)?;
                 let rows = select.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -427,7 +439,7 @@ impl Store {
                 hosts: group("SELECT state, count(*) FROM hosts GROUP BY state")?,
                 urls: group("SELECT state, count(*) FROM urls GROUP BY state")?,
             })
-        })
+        }
     }
 }
 

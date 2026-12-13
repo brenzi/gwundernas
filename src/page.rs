@@ -70,10 +70,14 @@ impl Parsed {
     }
 }
 
-pub fn parse(html: &str, base: &Url, robots_header: Option<&str>) -> Parsed {
+pub fn parse(html: &str, base: &Url, robots_headers: &[String]) -> Parsed {
     let document = Html::parse_document(html);
-    let directives = Directives::read(&meta_content(&document, "robots"))
-        .and(robots_header.map(Directives::read).unwrap_or_default());
+    let directives = Directives::read(&meta_content(&document, "robots")).and(
+        robots_headers
+            .iter()
+            .map(|header| Directives::read(header))
+            .fold(Directives::default(), Directives::and),
+    );
     Parsed {
         title: collapse(&first_text(&document, "title")),
         description: collapse(&meta_content(&document, "description")),
@@ -270,7 +274,7 @@ mod tests {
                <a href="other">relative</a> <a href="https://elsewhere.net/x#frag">abs</a>
                <a href="mailto:a@b.c">mail</a> <a href="/skip" rel="nofollow">skip</a></body></html>"#,
             &base(),
-            None,
+            &[],
         );
         assert_eq!(parsed.title, "The Title");
         assert_eq!(parsed.description, "A short description.");
@@ -296,7 +300,7 @@ mod tests {
             r#"<html><head><meta name="robots" content="noindex, nofollow"></head>
                <body><a href="/a">a</a></body></html>"#,
             &base(),
-            None,
+            &[],
         );
         assert!(parsed.noindex);
         assert!(parsed.nofollow);
@@ -307,13 +311,17 @@ mod tests {
     fn reads_directives_exactly_and_from_the_header() {
         let page = r#"<html><head><meta name="robots" content="index, follow, max-image-preview:none"></head>
                <body><a href="/a">a</a></body></html>"#;
-        let parsed = parse(page, &base(), None);
+        let parsed = parse(page, &base(), &[]);
         assert!(!parsed.noindex && !parsed.nofollow);
-        let parsed = parse(page, &base(), Some("otherbot: noindex, nofollow"));
+        let parsed = parse(page, &base(), &["otherbot: noindex, nofollow".into()]);
         assert!(!parsed.noindex && !parsed.nofollow);
-        let parsed = parse(page, &base(), Some("gwundernas: noindex"));
+        let parsed = parse(
+            page,
+            &base(),
+            &["otherbot: noindex".into(), "gwundernas: noindex".into()],
+        );
         assert!(parsed.noindex && !parsed.nofollow);
-        let parsed = parse(page, &base(), Some("none"));
+        let parsed = parse(page, &base(), &["none".into()]);
         assert!(parsed.noindex && parsed.nofollow && parsed.links.is_empty());
     }
 
@@ -323,7 +331,7 @@ mod tests {
             r#"<html><head><link rel="alternate" hreflang="de-CH" href="/de/">
                <link rel="alternate" hreflang="fr" href="/fr/"></head><body></body></html>"#,
             &base(),
-            None,
+            &[],
         );
         assert_eq!(
             parsed.alternates,
@@ -352,7 +360,7 @@ mod tests {
         let parsed = parse(
             "<html><body><p>Only body text here.</p></body></html>",
             &base(),
-            None,
+            &[],
         );
         assert_eq!(parsed.excerpt(), "Only body text here.");
     }

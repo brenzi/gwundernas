@@ -177,7 +177,8 @@ async fn crawls_english_pages_within_robots_txt() {
     assert_eq!(crawl.index.documents(), 5);
     assert_eq!(paths(&crawl.index, "glaciers", &host).len(), 2);
     assert_eq!(paths(&crawl.index, "exhibit", &host), ["/a", "/b"]);
-    assert!(crawl.index.search("musée", None, 1).unwrap().is_empty());
+    let found = crawl.index.search("musée", None, 1).unwrap();
+    assert!(found.is_empty(), "{found:?} requests {:?}", site.requests.lock().unwrap().iter().map(|(p, _, _)| p.clone()).collect::<Vec<_>>());
     assert_eq!(
         requested(&site, "private/x"),
         0,
@@ -480,4 +481,123 @@ async fn serves_the_api_behind_a_token() {
         store.host("docs.example.org").unwrap().unwrap().state,
         HostState::Pending
     );
+}
+
+async fn recrawl_now(store: &Store, host: &str, paths: &[&str]) {
+    for path in paths {
+        store
+            .set_url_state(
+                &format!("http://{host}/{path}"),
+                UrlState::Fetched,
+                Some(200),
+                0,
+            )
+            .unwrap();
+    }
+    store.postpone_host(host, 0).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removes_a_redirected_page_that_disappears() {
+    let gone = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&gone);
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                html(
+                    "Home",
+                    &format!(r#"<p>{ENGLISH}</p><a href="/old">old</a>"#),
+                )
+            }),
+        )
+        .route("/old", get(|| async { Redirect::permanent("/new") }))
+        .route(
+            "/new",
+            get(move || {
+                let gone = flag.load(Ordering::Relaxed);
+                async move {
+                    if gone {
+                        StatusCode::NOT_FOUND.into_response()
+                    } else {
+                        html("Moraine", &format!("<p>Moraine. {ENGLISH}</p>"))
+                    }
+                }
+            }),
+        );
+    let host = serve(app).await;
+    let data = tempfile::tempdir().unwrap();
+    let first = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    assert_eq!(paths(&first.index, "moraine", &host), ["/new"]);
+    recrawl_now(&first.store, &host, &["", "old"]).await;
+    drop(first);
+    gone.store(true, Ordering::Relaxed);
+    let second = crawl(config(data.path(), 50), &[]).await;
+    assert!(second.index.search("moraine", None, 1).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keeps_a_page_through_a_temporary_server_error() {
+    let failing = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&failing);
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async { html("Home", &format!(r#"<p>{ENGLISH}</p><a href="/a">a</a>"#)) }),
+        )
+        .route(
+            "/a",
+            get(move || {
+                let failing = flag.load(Ordering::Relaxed);
+                async move {
+                    if failing {
+                        StatusCode::BAD_GATEWAY.into_response()
+                    } else {
+                        html("Drumlin", &format!("<p>Drumlin. {ENGLISH}</p>"))
+                    }
+                }
+            }),
+        );
+    let host = serve(app).await;
+    let data = tempfile::tempdir().unwrap();
+    let first = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    assert_eq!(paths(&first.index, "drumlin", &host), ["/a"]);
+    recrawl_now(&first.store, &host, &["a"]).await;
+    drop(first);
+    failing.store(true, Ordering::Relaxed);
+    let second = crawl(config(data.path(), 50), &[]).await;
+    assert_eq!(paths(&second.index, "drumlin", &host), ["/a"]);
+    let due = second
+        .store
+        .due_urls(&host, now() + 2 * 86_400, 10)
+        .unwrap();
+    assert!(due.iter().any(|url| url.url.ends_with("/a")), "{due:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stops_when_the_indexer_stops() {
+    let (host, _) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    config.crawl.workers = 8;
+    let config = Arc::new(config);
+    let store = Arc::new(Store::open(&config.state_path()).unwrap());
+    store.add_hosts(std::slice::from_ref(&host)).unwrap();
+    let (operations, received) = mpsc::channel(1);
+    drop(received);
+    let crawler =
+        Arc::new(Crawler::new(Arc::clone(&config), Arc::clone(&store), operations).unwrap());
+    let (_stop, stopped) = watch::channel(false);
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        crawler.run(stopped, Finish::OnStop),
+    )
+    .await
+    .expect("the crawler stops by itself");
+    assert!(
+        result
+            .unwrap_err()
+            .is::<gwundernas::crawl::IndexerStopped>()
+    );
+    assert!(store.host(&host).unwrap().unwrap().next_fetch > now() + 3000);
 }

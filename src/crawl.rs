@@ -27,6 +27,7 @@ const OUTAGE_SECS: i64 = 300;
 const OUTAGE_WAIT_SECS: i64 = 600;
 const CLAIM_BATCH: usize = 1_000;
 const IDLE_WAIT: Duration = Duration::from_secs(1);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 5;
 const ROBOT_NAME: &str = "gwundernas";
 
@@ -53,6 +54,7 @@ pub struct Crawler {
     index: mpsc::Sender<IndexOp>,
     schedule: Mutex<Schedule>,
     last_response: AtomicI64,
+    parses: tokio::sync::Semaphore,
     pub stats: Stats,
 }
 
@@ -75,9 +77,10 @@ enum Fetched {
         url: Url,
         status: u16,
         html: String,
-        robots: Option<String>,
+        robots: Vec<String>,
     },
     Refused {
+        url: Url,
         status: u16,
         retry_after: Option<i64>,
     },
@@ -198,7 +201,9 @@ fn base_client(config: &Config) -> reqwest::ClientBuilder {
 }
 
 pub fn download_client(config: &Config) -> anyhow::Result<reqwest::Client> {
-    Ok(base_client(config).build()?)
+    Ok(base_client(config)
+        .read_timeout(DOWNLOAD_READ_TIMEOUT)
+        .build()?)
 }
 
 fn crawl_client(config: &Config) -> anyhow::Result<reqwest::Client> {
@@ -236,7 +241,10 @@ impl Crawler {
             store,
             index,
             schedule: Mutex::new(Schedule::default()),
-            last_response: AtomicI64::new(now()),
+            last_response: AtomicI64::new(0),
+            parses: tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(4, |cores| cores.get()),
+            ),
             stats: Stats::default(),
         })
     }
@@ -246,11 +254,18 @@ impl Crawler {
         stop: watch::Receiver<bool>,
         finish: Finish,
     ) -> anyhow::Result<()> {
-        let workers: Vec<_> = (0..self.config.crawl.workers.max(1))
-            .map(|_| tokio::spawn(Arc::clone(&self).work(stop.clone(), finish)))
-            .collect();
-        for worker in workers {
-            worker.await??;
+        let mut workers = tokio::task::JoinSet::new();
+        for _ in 0..self.config.crawl.workers.max(1) {
+            workers.spawn(Arc::clone(&self).work(stop.clone(), finish));
+        }
+        while let Some(worker) = workers.join_next().await {
+            if let Err(error) = worker
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+            {
+                workers.abort_all();
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -273,13 +288,12 @@ impl Crawler {
             };
             let result = self.session(&host, &stop).await;
             self.release(&host);
-            match result {
-                Ok(()) => {}
-                Err(error) if error.is::<IndexerStopped>() => return Err(error),
-                Err(error) => {
-                    tracing::warn!(host, "session failed: {error:#}");
-                    self.store.postpone_host(&host, now() + RETRY_SECS)?;
+            if let Err(error) = result {
+                self.store.postpone_host(&host, now() + RETRY_SECS)?;
+                if error.is::<IndexerStopped>() {
+                    return Err(error);
                 }
+                tracing::warn!(host, "session failed: {error:#}");
             }
             tokio::task::yield_now().await;
         }
@@ -348,6 +362,11 @@ impl Crawler {
         now() - self.last_response.load(Ordering::Relaxed) > OUTAGE_SECS
     }
 
+    async fn exclude(&self, host: &str) -> anyhow::Result<()> {
+        self.store.set_host_state(host, HostState::Excluded)?;
+        self.send(IndexOp::DeleteHost(host.to_string())).await
+    }
+
     async fn send(&self, op: IndexOp) -> anyhow::Result<()> {
         self.index.send(op).await.map_err(|_| IndexerStopped)?;
         Ok(())
@@ -362,13 +381,13 @@ impl Crawler {
         let admitted = Url::parse(&format!("http://{host}/"))
             .is_ok_and(|url| AddressPolicy::of(&self.config).admits_url(&url));
         if !admitted {
-            store.set_host_state(host, HostState::Excluded)?;
+            self.exclude(host).await?;
             return Ok(());
         }
         let robot = match self.robots(host).await? {
             Robots::Rules(robot) => robot,
             Robots::Unparseable => {
-                store.set_host_state(host, HostState::Excluded)?;
+                self.exclude(host).await?;
                 return Ok(());
             }
             Robots::Unavailable => {
@@ -380,7 +399,9 @@ impl Crawler {
                 return Ok(());
             }
             Robots::Unreachable => {
-                store.record_host_failure(host)?;
+                if store.record_host_failure(host)? == HostState::Excluded {
+                    self.exclude(host).await?;
+                }
                 store.postpone_host(host, now() + RETRY_SECS)?;
                 return Ok(());
             }
@@ -392,7 +413,7 @@ impl Crawler {
             .max(crawl.host_delay());
         if !store.has_urls(host)? {
             if !robot.allowed("/") {
-                store.set_host_state(host, HostState::Excluded)?;
+                self.exclude(host).await?;
                 return Ok(());
             }
             let root = self.root(host, 0).context("no scheme configured")?;
@@ -475,14 +496,23 @@ impl Crawler {
         })
     }
 
-    async fn skip(&self, due: &DueUrl, status: Option<u16>) -> anyhow::Result<()> {
+    async fn skip(
+        &self,
+        due: &DueUrl,
+        status: Option<u16>,
+        reached: Option<&Url>,
+    ) -> anyhow::Result<()> {
         self.store.set_url_state(
             &due.url,
             UrlState::Skipped,
             status,
             now() + self.config.crawl.recrawl_secs(),
         )?;
-        self.send(IndexOp::Delete(due.url.clone())).await
+        self.send(IndexOp::Delete(due.url.clone())).await?;
+        match reached.map(Url::to_string) {
+            Some(reached) if reached != due.url => self.send(IndexOp::Delete(reached)).await,
+            _ => Ok(()),
+        }
     }
 
     async fn visit(
@@ -504,7 +534,7 @@ impl Crawler {
             })
         };
         if !robot.allowed(&due.url) {
-            self.skip(due, None).await?;
+            self.skip(due, None, None).await?;
             return stay(state);
         }
         let fetched = self.fetch(&due.url).await?;
@@ -517,6 +547,7 @@ impl Crawler {
             Fetched::Refused {
                 status,
                 retry_after,
+                ..
             } if status == 429 || status == 503 => {
                 let until = now()
                     + retry_after
@@ -528,10 +559,14 @@ impl Crawler {
                     back_off: Some(until),
                 });
             }
-            Fetched::Refused { status, .. } => {
-                self.skip(due, Some(status)).await?;
+            Fetched::Refused { status, .. } if status >= 500 => {
+                self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                return self.unreachable(host, state, due).await;
+            }
+            Fetched::Refused { url, status, .. } => {
+                self.skip(due, Some(status), Some(&url)).await?;
                 if pending_root {
-                    store.set_host_state(host, HostState::Excluded)?;
+                    self.exclude(host).await?;
                     return stay(HostState::Excluded);
                 }
                 return stay(state);
@@ -546,20 +581,20 @@ impl Crawler {
         store.clear_host_failures(host)?;
         let final_host = host_key(&url);
         if final_host.as_deref() != Some(host) {
-            self.skip(due, Some(status)).await?;
+            self.skip(due, Some(status), None).await?;
             if pending_root {
                 if let Some(target) = final_host {
                     store.insert_hosts(&[(target, rank)], Source::Discovered)?;
                 }
-                store.set_host_state(host, HostState::Excluded)?;
+                self.exclude(host).await?;
                 return stay(HostState::Excluded);
             }
             return stay(state);
         }
         let parsed = {
+            let _permit = self.parses.acquire().await?;
             let url = url.clone();
-            tokio::task::spawn_blocking(move || page::parse(&html, &url, robots_header.as_deref()))
-                .await?
+            tokio::task::spawn_blocking(move || page::parse(&html, &url, &robots_header)).await?
         };
         let language = parsed.language();
         let state = match (state, language) {
@@ -572,9 +607,9 @@ impl Crawler {
                     .alternates
                     .iter()
                     .find(|(_, alternate)| host_key(alternate).as_deref() == Some(host));
-                self.skip(due, Some(status)).await?;
+                self.skip(due, Some(status), Some(&url)).await?;
                 let Some((_, alternate)) = alternate else {
-                    store.set_host_state(host, HostState::Excluded)?;
+                    self.exclude(host).await?;
                     return stay(HostState::Excluded);
                 };
                 store.set_host_state(host, HostState::Active)?;
@@ -607,7 +642,7 @@ impl Crawler {
             )?;
         }
         let Some(language) = language.filter(|_| !parsed.noindex && canonical.is_none()) else {
-            self.skip(due, Some(status)).await?;
+            self.skip(due, Some(status), Some(&url)).await?;
             return stay(state);
         };
         self.send(IndexOp::Put(Document {
@@ -667,6 +702,7 @@ impl Crawler {
         }
         let state = store.record_host_failure(host)?;
         if state == HostState::Excluded {
+            self.exclude(host).await?;
             return Ok(Visit {
                 state,
                 back_off: None,
@@ -710,11 +746,18 @@ impl Crawler {
             .is_some_and(|value| value.to_ascii_lowercase().contains("text/html"));
         if !response.status().is_success() || !html {
             return Ok(Fetched::Refused {
+                url: response.url().clone(),
                 status,
                 retry_after: header(RETRY_AFTER).and_then(|value| value.trim().parse().ok()),
             });
         }
-        let robots = header(reqwest::header::HeaderName::from_static("x-robots-tag"));
+        let robots = response
+            .headers()
+            .get_all("x-robots-tag")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_string)
+            .collect();
         let final_url = response.url().clone();
         match read_capped(response, self.config.crawl.max_page_bytes).await {
             Ok(body) => Ok(Fetched::Page {
