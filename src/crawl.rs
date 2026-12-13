@@ -27,15 +27,26 @@ const OUTAGE_SECS: i64 = 300;
 const OUTAGE_WAIT_SECS: i64 = 600;
 const CLAIM_BATCH: usize = 1_000;
 const IDLE_WAIT: Duration = Duration::from_secs(1);
+const IDLE_HORIZON_SECS: i64 = 10;
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 5;
 const ROBOT_NAME: &str = "gwundernas";
 
 #[derive(Default)]
 pub struct Stats {
+    pub sessions: AtomicU64,
+    pub robots: AtomicU64,
     pub fetched: AtomicU64,
     pub indexed: AtomicU64,
     pub failed: AtomicU64,
+    pub request_ms: AtomicU64,
+}
+
+impl Stats {
+    fn add_request_time(&self, started: std::time::Instant) {
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.request_ms.fetch_add(elapsed, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +240,14 @@ fn seconds(duration: Duration) -> i64 {
     duration.as_secs_f64().ceil() as i64
 }
 
+fn next_visit_secs(delay: Duration) -> i64 {
+    if delay.is_zero() {
+        0
+    } else {
+        seconds(delay) + 1
+    }
+}
+
 impl Crawler {
     pub fn new(
         config: Arc<Config>,
@@ -277,7 +296,7 @@ impl Crawler {
     ) -> anyhow::Result<()> {
         while !*stop.borrow() {
             let Some(host) = self.claim()? else {
-                if finish == Finish::WhenIdle && self.claimed_count() == 0 {
+                if finish == Finish::WhenIdle && self.idle()? {
                     return Ok(());
                 }
                 tokio::select! {
@@ -286,6 +305,7 @@ impl Crawler {
                 }
                 continue;
             };
+            self.stats.sessions.fetch_add(1, Ordering::Relaxed);
             let result = self.session(&host, &stop).await;
             self.release(&host);
             if let Err(error) = result {
@@ -343,11 +363,17 @@ impl Crawler {
         }
     }
 
-    fn claimed_count(&self) -> usize {
-        self.schedule
+    fn idle(&self) -> anyhow::Result<bool> {
+        let claimed = self
+            .schedule
             .lock()
             .map(|schedule| schedule.claimed.len())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let soon = self
+            .store
+            .earliest_due()?
+            .is_some_and(|due| due <= now() + IDLE_HORIZON_SECS);
+        Ok(claimed == 0 && !soon)
     }
 
     fn root(&self, host: &str, scheme_index: usize) -> Option<String> {
@@ -423,7 +449,17 @@ impl Crawler {
         let mut links: HashMap<String, u32> = HashMap::new();
         let mut earliest = now() + seconds(delay);
         let mut stop = stop.clone();
-        for due in store.due_urls(host, now(), crawl.session_pages)? {
+        for (position, due) in store
+            .due_urls(host, now(), crawl.session_pages)?
+            .into_iter()
+            .enumerate()
+        {
+            if position > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = stop.changed() => break,
+                }
+            }
             if *stop.borrow() {
                 break;
             }
@@ -438,15 +474,11 @@ impl Crawler {
             if state == HostState::Excluded {
                 break;
             }
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = stop.changed() => break,
-            }
         }
         store.add_host_links(host, &links)?;
         store.schedule_host(
             host,
-            earliest.max(now() + seconds(delay)),
+            earliest.max(now() + next_visit_secs(delay)),
             now() + crawl.recrawl_secs(),
         )?;
         Ok(())
@@ -459,7 +491,11 @@ impl Crawler {
                 let mut response = None;
                 for scheme in &self.config.crawl.schemes {
                     let url = format!("{}://{host}/robots.txt", scheme.as_str());
-                    match self.client.get(&url).send().await {
+                    self.stats.robots.fetch_add(1, Ordering::Relaxed);
+                    let started = std::time::Instant::now();
+                    let sent = self.client.get(&url).send().await;
+                    self.stats.add_request_time(started);
+                    match sent {
                         Ok(answer) => {
                             response = Some(answer);
                             break;
@@ -718,6 +754,13 @@ impl Crawler {
     }
 
     async fn fetch(&self, url: &str) -> anyhow::Result<Fetched> {
+        let started = std::time::Instant::now();
+        let fetched = self.fetch_page(url).await;
+        self.stats.add_request_time(started);
+        fetched
+    }
+
+    async fn fetch_page(&self, url: &str) -> anyhow::Result<Fetched> {
         let response = match self
             .client
             .get(url)

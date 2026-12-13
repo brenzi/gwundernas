@@ -167,10 +167,16 @@ async fn report_progress(crawler: Arc<Crawler>) {
     loop {
         ticker.tick().await;
         let stats = &crawler.stats;
+        let fetched = stats.fetched.swap(0, Ordering::Relaxed);
+        let robots = stats.robots.swap(0, Ordering::Relaxed);
+        let request_ms = stats.request_ms.swap(0, Ordering::Relaxed);
         tracing::info!(
-            fetched = stats.fetched.swap(0, Ordering::Relaxed),
+            sessions = stats.sessions.swap(0, Ordering::Relaxed),
+            robots,
+            fetched,
             indexed = stats.indexed.swap(0, Ordering::Relaxed),
             failed = stats.failed.swap(0, Ordering::Relaxed),
+            average_request_ms = request_ms / (fetched + robots).max(1),
             "last minute"
         );
     }

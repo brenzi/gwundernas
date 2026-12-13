@@ -204,6 +204,16 @@ impl Store {
         })
     }
 
+    pub fn earliest_due(&self) -> anyhow::Result<Option<i64>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT min(next_fetch) FROM hosts WHERE state IN ('pending', 'active')",
+                [],
+                |row| row.get(0),
+            )
+        })
+    }
+
     pub fn host(&self, host: &str) -> anyhow::Result<Option<HostRow>> {
         self.with(|c| {
             c.query_row(

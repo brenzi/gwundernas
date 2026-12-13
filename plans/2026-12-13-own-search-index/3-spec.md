@@ -80,7 +80,7 @@ URL:
 | Queued | network error, or 5xx other than 503 | Failed, retried after 1 day; the index keeps the page |
 | Fetched, Failed | `next_fetch <= now` | fetched again |
 
-A host's next session is at the earliest `next_fetch` of its Queued, Fetched and Failed URLs, at least `delay` after this session; without such URLs, at `now + recrawl_days`.
+A host's next session is at the earliest `next_fetch` of its Queued, Fetched and Failed URLs, at least `delay` after the session's last request; without such URLs, at `now + recrawl_days`.
 
 Crawl session of one worker:
 
@@ -92,14 +92,14 @@ loop:
   delay = max(config.host_delay, robots crawl-delay capped at 60 s)
   if host has no URL: queue root of the first scheme
   for up to session_pages URLs of host, lowest depth first, next_fetch <= now:
+    from the second URL on: wait delay, or stop
     if robots disallows url: Skipped; continue
     response = GET url, through the resolver that returns public addresses of address_family only
     page = parse(response), on a blocking thread, at most one parse per CPU
     apply URL and host transitions
     queue same-host links while the host has fewer than pages_per_host URLs and depth < max_depth
     count links to other hosts in host_links
-    wait delay, or stop
-  schedule host
+  schedule host: next session at least delay after the last request, rounded up to whole seconds
   release host
 on any error of a session: next session of the host after 1 h
 when the indexer stops: the host is postponed, all workers stop, and the process exits with an error
