@@ -32,28 +32,33 @@ pub struct Metrics {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Memory {
-    pub total: u64,
-    pub anon: u64,
-    pub file: u64,
-    pub limit: Option<u64>,
+struct Memory {
+    charged: u64,
+    anon: u64,
+    active_file: u64,
+    inactive_file: u64,
+    limit: Option<u64>,
+    swap: Option<u64>,
 }
 
 impl Memory {
-    pub fn read(cgroup: &Path) -> Option<Memory> {
+    fn read(cgroup: &Path) -> Option<Memory> {
         let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).ok();
+        let number = |name: &str| read(name)?.trim().parse().ok();
         let stat = read("memory.stat")?;
         let field = |key: &str| {
-            stat.lines().find_map(|line| {
-                let (name, value) = line.split_once(' ')?;
-                (name == key).then(|| value.trim().parse().ok())?
-            })
+            stat.lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))?
+                .parse()
+                .ok()
         };
         Some(Memory {
-            total: read("memory.current")?.trim().parse().ok()?,
+            charged: number("memory.current")?,
             anon: field("anon")?,
-            file: field("file")?,
-            limit: read("memory.max").and_then(|text| text.trim().parse().ok()),
+            active_file: field("active_file")?,
+            inactive_file: field("inactive_file")?,
+            limit: number("memory.max"),
+            swap: number("memory.swap.current"),
         })
     }
 }
@@ -65,8 +70,8 @@ pub fn own_cgroup() -> Option<PathBuf> {
 fn cgroup_of(proc_cgroup: &str) -> Option<PathBuf> {
     let path = proc_cgroup
         .lines()
-        .find_map(|line| line.strip_prefix("0::"))?;
-    Some(Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/')))
+        .find_map(|line| line.strip_prefix("0::/"))?;
+    (!path.split('/').any(|part| part == "..")).then(|| Path::new("/sys/fs/cgroup").join(path))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,13 +166,24 @@ fn value(out: &mut String, name: &str, labels: &str, value: impl std::fmt::Displ
     let _ = writeln!(out, "{name}{labels} {value}");
 }
 
+fn labelled<K: std::fmt::Display, V: std::fmt::Display>(
+    out: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    label: &str,
+    values: impl IntoIterator<Item = (K, V)>,
+) {
+    family(out, name, kind, help);
+    for (key, count) in values {
+        value(out, name, &format!("{{{label}=\"{key}\"}}"), count);
+    }
+}
+
 fn by_state(out: &mut String, name: &str, help: &str, states: &HashMap<String, i64>) {
-    family(out, name, "gauge", help);
     let mut states: Vec<_> = states.iter().collect();
     states.sort();
-    for (state, count) in states {
-        value(out, name, &format!("{{state=\"{state}\"}}"), count);
-    }
+    labelled(out, name, "gauge", help, "state", states);
 }
 
 impl Metrics {
@@ -267,20 +283,14 @@ impl Metrics {
             family(&mut out, name, "counter", help);
             value(&mut out, name, "", total);
         }
-        family(
+        labelled(
             &mut out,
             "gwundernas_responses_total",
             "counter",
             "Page responses by HTTP status.",
+            "status",
+            statuses,
         );
-        for (status, count) in statuses {
-            value(
-                &mut out,
-                "gwundernas_responses_total",
-                &format!("{{status=\"{status}\"}}"),
-                count,
-            );
-        }
         family(
             &mut out,
             "gwundernas_documents",
@@ -303,48 +313,51 @@ impl Metrics {
             );
         }
         if let Some(sizes) = self.sizes.read().ok().and_then(|sizes| *sizes) {
-            family(
+            labelled(
                 &mut out,
                 "gwundernas_data_bytes",
                 "gauge",
                 "Bytes of files in the data directory by part, measured every few minutes.",
+                "part",
+                [("index", sizes.index), ("state", sizes.state)],
             );
-            for (part, bytes) in [("index", sizes.index), ("state", sizes.state)] {
-                value(
-                    &mut out,
-                    "gwundernas_data_bytes",
-                    &format!("{{part=\"{part}\"}}"),
-                    bytes,
-                );
-            }
         }
         if let Some(memory) = self.cgroup.as_deref().and_then(Memory::read) {
             family(
                 &mut out,
                 "gwundernas_memory_bytes",
                 "gauge",
-                "Memory of the process's cgroup: total, anonymous, and file pages including the mapped index.",
+                "Memory charged to the process's cgroup (memory.current): anonymous memory, page cache of the files it read or wrote, and kernel memory.",
             );
-            for (kind, bytes) in [
-                ("total", memory.total),
-                ("anon", memory.anon),
-                ("file", memory.file),
-            ] {
-                value(
-                    &mut out,
-                    "gwundernas_memory_bytes",
-                    &format!("{{kind=\"{kind}\"}}"),
-                    bytes,
-                );
-            }
-            if let Some(limit) = memory.limit {
-                family(
-                    &mut out,
+            value(&mut out, "gwundernas_memory_bytes", "", memory.charged);
+            labelled(
+                &mut out,
+                "gwundernas_memory_stat_bytes",
+                "gauge",
+                "Parts of that memory from memory.stat; docker stats shows gwundernas_memory_bytes minus inactive_file.",
+                "kind",
+                [
+                    ("anon", memory.anon),
+                    ("active_file", memory.active_file),
+                    ("inactive_file", memory.inactive_file),
+                ],
+            );
+            for (name, help, bytes) in [
+                (
                     "gwundernas_memory_limit_bytes",
-                    "gauge",
-                    "Memory limit of the process's cgroup.",
-                );
-                value(&mut out, "gwundernas_memory_limit_bytes", "", limit);
+                    "Memory limit of the process's cgroup (memory.max).",
+                    memory.limit,
+                ),
+                (
+                    "gwundernas_memory_swap_bytes",
+                    "Swap used by the process's cgroup (memory.swap.current).",
+                    memory.swap,
+                ),
+            ] {
+                if let Some(bytes) = bytes {
+                    family(&mut out, name, "gauge", help);
+                    value(&mut out, name, "", bytes);
+                }
             }
         }
         out
@@ -355,14 +368,12 @@ impl Metrics {
 mod tests {
     use super::*;
 
-    #[test]
-    fn renders_the_text_format() {
+    fn metrics(cgroup: &Path) -> Metrics {
         let counts = Counts {
             hosts: HashMap::from([("active".to_string(), 3), ("pending".to_string(), 7)]),
             urls: HashMap::from([("queued".to_string(), 11)]),
         };
-        let cgroup = cgroup("25769803776");
-        let metrics = Metrics {
+        Metrics {
             crawl: Arc::new(Stats::default()),
             search: Arc::new(SearchStats::default()),
             deep: Arc::new(DeepStats::default()),
@@ -372,8 +383,30 @@ mod tests {
                 index: 4096,
                 state: 512,
             }))),
-            cgroup: Some(cgroup.path().to_path_buf()),
-        };
+            cgroup: Some(cgroup.to_path_buf()),
+        }
+    }
+
+    fn cgroup(max: &str, swap: Option<&str>) -> tempfile::TempDir {
+        let cgroup = tempfile::tempdir().unwrap();
+        let write =
+            |name: &str, text: &str| std::fs::write(cgroup.path().join(name), text).unwrap();
+        write("memory.current", "1000\n");
+        write("memory.max", &format!("{max}\n"));
+        write(
+            "memory.stat",
+            "anon 600\nfile 300\nkernel 50\nanon_thp 0\nactive_file 120\ninactive_file 180\nfile_mapped 200\n",
+        );
+        if let Some(swap) = swap {
+            write("memory.swap.current", &format!("{swap}\n"));
+        }
+        cgroup
+    }
+
+    #[test]
+    fn renders_the_text_format() {
+        let limited = cgroup("25769803776", Some("4096"));
+        let metrics = metrics(limited.path());
         metrics.search.searches.store(2, Ordering::Relaxed);
         metrics.search.search_ms.store(1500, Ordering::Relaxed);
         metrics.deep.search.searches.store(3, Ordering::Relaxed);
@@ -403,10 +436,13 @@ mod tests {
             "gwundernas_data_bytes{part=\"index\"} 4096",
             "gwundernas_data_bytes{part=\"state\"} 512",
             "# TYPE gwundernas_memory_bytes gauge",
-            "gwundernas_memory_bytes{kind=\"total\"} 1000",
-            "gwundernas_memory_bytes{kind=\"anon\"} 600",
-            "gwundernas_memory_bytes{kind=\"file\"} 300",
+            "gwundernas_memory_bytes 1000",
+            "# TYPE gwundernas_memory_stat_bytes gauge",
+            "gwundernas_memory_stat_bytes{kind=\"anon\"} 600",
+            "gwundernas_memory_stat_bytes{kind=\"active_file\"} 120",
+            "gwundernas_memory_stat_bytes{kind=\"inactive_file\"} 180",
             "gwundernas_memory_limit_bytes 25769803776",
+            "gwundernas_memory_swap_bytes 4096",
         ] {
             assert!(
                 text.lines().any(|candidate| candidate == line),
@@ -415,32 +451,35 @@ mod tests {
         }
     }
 
-    fn cgroup(max: &str) -> tempfile::TempDir {
-        let cgroup = tempfile::tempdir().unwrap();
-        std::fs::write(cgroup.path().join("memory.current"), "1000\n").unwrap();
-        std::fs::write(cgroup.path().join("memory.max"), format!("{max}\n")).unwrap();
-        std::fs::write(
-            cgroup.path().join("memory.stat"),
-            "anon 600\nfile 300\nkernel 50\nanon_thp 0\nfile_mapped 200\n",
-        )
-        .unwrap();
-        cgroup
+    #[test]
+    fn leaves_out_an_unset_limit_and_swap() {
+        let unlimited = cgroup("max", None);
+        let text = metrics(unlimited.path()).render();
+        assert!(
+            text.lines()
+                .any(|line| line == "gwundernas_memory_bytes 1000")
+        );
+        assert!(!text.contains("gwundernas_memory_limit_bytes"), "{text}");
+        assert!(!text.contains("gwundernas_memory_swap_bytes"), "{text}");
     }
 
     #[test]
     fn reads_the_memory_of_a_cgroup() {
-        let limited = cgroup("2048");
+        let limited = cgroup("2048", Some("0"));
         assert_eq!(
             Memory::read(limited.path()),
             Some(Memory {
-                total: 1000,
+                charged: 1000,
                 anon: 600,
-                file: 300,
-                limit: Some(2048)
+                active_file: 120,
+                inactive_file: 180,
+                limit: Some(2048),
+                swap: Some(0),
             })
         );
-        let unlimited = cgroup("max");
-        assert_eq!(Memory::read(unlimited.path()).unwrap().limit, None);
+        let unlimited = cgroup("max", None);
+        let memory = Memory::read(unlimited.path()).unwrap();
+        assert_eq!((memory.limit, memory.swap), (None, None));
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(Memory::read(empty.path()), None);
     }
@@ -454,7 +493,12 @@ mod tests {
                 "/sys/fs/cgroup/system.slice/gwundernas.service"
             ))
         );
+        assert_eq!(
+            cgroup_of("12:memory:/docker/abc\n4:cpu:/docker/abc\n0::/docker/abc\n"),
+            Some(PathBuf::from("/sys/fs/cgroup/docker/abc"))
+        );
         assert_eq!(cgroup_of("4:memory:/docker/abc\n"), None);
+        assert_eq!(cgroup_of("0::/../other/sub\n"), None);
     }
 
     #[test]

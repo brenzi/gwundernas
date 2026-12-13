@@ -144,7 +144,7 @@ With `metrics_listen` set, a second listener serves `GET /metrics` in Prometheus
 | `gwundernas_documents` | gauge |
 | `gwundernas_hosts{state}`, `gwundernas_urls{state}`, counted every 5 minutes | gauge |
 | `gwundernas_data_bytes{part}`, measured every 5 minutes: `part="index"` the files under `index/`, `part="state"` `state.sqlite` with its `-wal` and `-shm` files; a missing file counts as 0, and a failed measurement keeps the last value | gauge |
-| `gwundernas_memory_bytes{kind}`, read at each scrape from the process's cgroup v2 (`/proc/self/cgroup`, line `0::<path>`, under `/sys/fs/cgroup`): `kind="total"` `memory.current`, `kind="anon"` and `kind="file"` the fields of `memory.stat`; `gwundernas_memory_limit_bytes`: `memory.max` unless it is `max`; without cgroup v2 both are left out | gauge |
+| Memory of the process's cgroup v2, found at start from the line `0::/<path>` of `/proc/self/cgroup` under `/sys/fs/cgroup`, its files read at each scrape: `gwundernas_memory_bytes` from `memory.current` (anonymous memory, page cache of the files it read or wrote, kernel memory); `gwundernas_memory_stat_bytes{kind}` with `anon`, `active_file` and `inactive_file` of `memory.stat`, where `docker stats` shows `memory_bytes − inactive_file`; `gwundernas_memory_limit_bytes` from `memory.max` unless it is `max`; `gwundernas_memory_swap_bytes` from `memory.swap.current` where it exists. All are left out when `memory.current` or `memory.stat` cannot be read | gauge |
 
 With `api_token_file` set, every route except `/healthz` requires `Authorization: Bearer <token>`, else 401. An empty token file is refused at start.
 
@@ -220,7 +220,7 @@ Size, measured on synthetic data: about 260 bytes per URL row and 740 bytes per 
 | `deep.rs` | deep search: live fetch, passages, reranker request (section 7a) |
 | `index.rs` | schema, indexer task, search |
 | `api.rs` | HTTP routes, token check |
-| `metrics.rs` | Prometheus text format, counts and data sizes refreshed every 5 minutes |
+| `metrics.rs` | Prometheus text format, counts and data sizes refreshed every 5 minutes, memory of the process's cgroup read at each scrape |
 
 Configuration defaults:
 
@@ -271,7 +271,7 @@ The process runs in a container whose memory and CPU limits are set by the deplo
 | R7 | `crawl::crawls_english_pages_within_robots_txt`: robots.txt, user agent, external hosts not crawled; `crawl::waits_between_requests_to_a_host`: requests to a host at least the delay apart; `page::reads_directives_exactly_and_from_the_header`; `crawl::backs_off_when_the_root_is_unavailable`; `crawl::postpones_a_host_whose_robots_txt_fails`; `crawl::refuses_private_addresses`; `crawl::refuses_addresses_of_another_family` |
 | R9 | `seed`: the first `top` hosts are read, reversed host names restored, header skipped, rank decreasing |
 | section 2 | `store`: exclusion after consecutive failures only, `add` of an excluded host, scheduling without due URLs, requeue of a failed URL; `crawl::moves_a_redirected_root_to_its_target_host`; `crawl::removes_a_redirected_page_that_disappears`; `crawl::keeps_a_page_through_a_temporary_server_error`; `crawl::stops_when_the_indexer_stops`; `index::delete_removes_a_page` |
-| metrics | `crawl::exposes_crawl_and_search_metrics`; `metrics::renders_the_text_format`; `metrics::measures_the_data_directory`; `metrics::refresh_keeps_the_last_measurement`; `metrics::reads_the_memory_of_a_cgroup`; `metrics::finds_the_own_cgroup` |
+| metrics | `crawl::exposes_crawl_and_search_metrics`; `metrics::renders_the_text_format`; `metrics::measures_the_data_directory`; `metrics::refresh_keeps_the_last_measurement`; `metrics::reads_the_memory_of_a_cgroup`; `metrics::leaves_out_an_unset_limit_and_swap`; `metrics::finds_the_own_cgroup` |
 | search | `index`: rank order, at most 2 results per host, full pages despite a dominant host, re-crawl replaces, OR fallback, page clamp |
 | parse | `page`: title, description, canonical, links, character sets, alternates, script and style text left out |
 
