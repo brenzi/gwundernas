@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::io;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -11,10 +13,11 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 
 use crate::api::SearchStats;
+use crate::config::Config;
 use crate::crawl::{Stats, Totals};
 use crate::deep::DeepStats;
 use crate::index::SearchIndex;
-use crate::store::{Counts, Store};
+use crate::store::Counts;
 
 #[derive(Clone)]
 pub struct Metrics {
@@ -23,6 +26,51 @@ pub struct Metrics {
     pub deep: Arc<DeepStats>,
     pub index: Arc<SearchIndex>,
     pub counts: Arc<RwLock<Option<Counts>>>,
+    pub sizes: Arc<RwLock<Option<DataSizes>>>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DataSizes {
+    pub index: u64,
+    pub state: u64,
+}
+
+impl DataSizes {
+    pub fn measure(config: &Config) -> anyhow::Result<DataSizes> {
+        let state = ["", "-wal", "-shm"]
+            .into_iter()
+            .map(|suffix| {
+                let mut path = config.state_path().into_os_string();
+                path.push(suffix);
+                file_bytes(Path::new(&path))
+            })
+            .sum::<io::Result<u64>>()?;
+        Ok(DataSizes {
+            index: directory_bytes(&config.index_path())?,
+            state,
+        })
+    }
+}
+
+fn file_bytes(path: &Path) -> io::Result<u64> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
+fn directory_bytes(path: &Path) -> io::Result<u64> {
+    std::fs::read_dir(path)?
+        .map(|entry| {
+            let path = entry?.path();
+            if path.is_dir() {
+                directory_bytes(&path)
+            } else {
+                file_bytes(&path)
+            }
+        })
+        .sum()
 }
 
 pub fn router(metrics: Metrics) -> Router {
@@ -38,23 +86,23 @@ async fn serve(State(metrics): State<Metrics>) -> impl IntoResponse {
     )
 }
 
-pub async fn refresh_counts(
-    store: Arc<Store>,
-    counts: Arc<RwLock<Option<Counts>>>,
+pub async fn refresh<T: Send + Sync + 'static>(
+    what: &'static str,
     every: Duration,
+    into: Arc<RwLock<Option<T>>>,
+    measure: impl Fn() -> anyhow::Result<T> + Clone + Send + 'static,
 ) {
     let mut ticker = tokio::time::interval(every);
     loop {
         ticker.tick().await;
-        let store = Arc::clone(&store);
-        match tokio::task::spawn_blocking(move || store.counts()).await {
+        match tokio::task::spawn_blocking(measure.clone()).await {
             Ok(Ok(fresh)) => {
-                if let Ok(mut counts) = counts.write() {
-                    *counts = Some(fresh);
+                if let Ok(mut slot) = into.write() {
+                    *slot = Some(fresh);
                 }
             }
-            Ok(Err(error)) => tracing::warn!("counting hosts and URLs failed: {error:#}"),
-            Err(error) => tracing::warn!("counting hosts and URLs failed: {error}"),
+            Ok(Err(error)) => tracing::warn!("{what} failed: {error:#}"),
+            Err(error) => tracing::warn!("{what} failed: {error}"),
         }
     }
 }
@@ -208,6 +256,22 @@ impl Metrics {
                 &counts.urls,
             );
         }
+        if let Some(sizes) = self.sizes.read().ok().and_then(|sizes| *sizes) {
+            family(
+                &mut out,
+                "gwundernas_data_bytes",
+                "gauge",
+                "Bytes of files in the data directory by part, measured every few minutes.",
+            );
+            for (part, bytes) in [("index", sizes.index), ("state", sizes.state)] {
+                value(
+                    &mut out,
+                    "gwundernas_data_bytes",
+                    &format!("{{part=\"{part}\"}}"),
+                    bytes,
+                );
+            }
+        }
         out
     }
 }
@@ -228,6 +292,10 @@ mod tests {
             deep: Arc::new(DeepStats::default()),
             index: Arc::new(SearchIndex::in_memory().unwrap()),
             counts: Arc::new(RwLock::new(Some(counts))),
+            sizes: Arc::new(RwLock::new(Some(DataSizes {
+                index: 4096,
+                state: 512,
+            }))),
         };
         metrics.search.searches.store(2, Ordering::Relaxed);
         metrics.search.search_ms.store(1500, Ordering::Relaxed);
@@ -254,11 +322,37 @@ mod tests {
             "gwundernas_hosts{state=\"active\"} 3",
             "gwundernas_hosts{state=\"pending\"} 7",
             "gwundernas_urls{state=\"queued\"} 11",
+            "# TYPE gwundernas_data_bytes gauge",
+            "gwundernas_data_bytes{part=\"index\"} 4096",
+            "gwundernas_data_bytes{part=\"state\"} 512",
         ] {
             assert!(
                 text.lines().any(|candidate| candidate == line),
                 "{line} missing in\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn measures_the_data_directory() {
+        let data = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: data.path().to_path_buf(),
+            ..Config::default()
+        };
+        let segments = config.index_path().join("segments");
+        std::fs::create_dir_all(&segments).unwrap();
+        std::fs::write(config.index_path().join("meta.json"), [0; 10]).unwrap();
+        std::fs::write(segments.join("a.idx"), [0; 20]).unwrap();
+        std::fs::write(config.state_path(), [0; 7]).unwrap();
+        std::fs::write(data.path().join("state.sqlite-wal"), [0; 3]).unwrap();
+        std::fs::write(data.path().join("unrelated"), [0; 100]).unwrap();
+        assert_eq!(
+            DataSizes::measure(&config).unwrap(),
+            DataSizes {
+                index: 30,
+                state: 10
+            }
+        );
     }
 }

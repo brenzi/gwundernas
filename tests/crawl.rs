@@ -669,8 +669,12 @@ async fn stops_when_the_indexer_stops() {
 async fn exposes_crawl_and_search_metrics() {
     let (host, _) = museum_site().await;
     let data = tempfile::tempdir().unwrap();
-    let crawl = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    let config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
     let counts = Arc::new(std::sync::RwLock::new(Some(crawl.store.counts().unwrap())));
+    let sizes = Arc::new(std::sync::RwLock::new(Some(
+        gwundernas::metrics::DataSizes::measure(&config).unwrap(),
+    )));
     let search = Arc::new(gwundernas::api::SearchStats::default());
     let api = serve(router(Api {
         index: Arc::clone(&crawl.index),
@@ -686,6 +690,7 @@ async fn exposes_crawl_and_search_metrics() {
         deep: Arc::default(),
         index: crawl.index,
         counts,
+        sizes,
     }))
     .await;
     reqwest::get(format!("http://{api}/search?q=glacier"))
@@ -712,6 +717,8 @@ async fn exposes_crawl_and_search_metrics() {
     assert_eq!(value("gwundernas_documents"), 5.0);
     assert_eq!(value("gwundernas_hosts{state=\"active\"}"), 1.0);
     assert_eq!(value("gwundernas_searches_total"), 1.0);
+    assert!(value("gwundernas_data_bytes{part=\"index\"}") > 1000.0);
+    assert!(value("gwundernas_data_bytes{part=\"state\"}") > 1000.0);
 }
 
 #[derive(Default)]

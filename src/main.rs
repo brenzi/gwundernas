@@ -11,14 +11,14 @@ use gwundernas::config::Config;
 use gwundernas::crawl::{self, Crawler, Finish, Stats, Totals};
 use gwundernas::deep::DeepSearch;
 use gwundernas::index::{SearchIndex, run_indexer};
-use gwundernas::metrics::{self, Metrics};
+use gwundernas::metrics::{self, DataSizes, Metrics};
 use gwundernas::page::Language;
 use gwundernas::store::{Source, Store};
 use gwundernas::{normalize_hosts, seed};
 
 const DOCUMENT_QUEUE: usize = 1024;
 const PROGRESS_EVERY: Duration = Duration::from_secs(60);
-const COUNTS_EVERY: Duration = Duration::from_secs(300);
+const MEASURE_EVERY: Duration = Duration::from_secs(300);
 
 #[derive(Parser)]
 #[command(version, about = "A web crawler and search index for SearXNG")]
@@ -145,10 +145,24 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let metrics_server = match &config.metrics_listen {
         Some(address) => {
             let counts = Arc::default();
-            let refresh = tokio::spawn(metrics::refresh_counts(
-                Arc::clone(&store),
+            let count = tokio::spawn(metrics::refresh(
+                "counting hosts and URLs",
+                MEASURE_EVERY,
                 Arc::clone(&counts),
-                COUNTS_EVERY,
+                {
+                    let store = Arc::clone(&store);
+                    move || store.counts()
+                },
+            ));
+            let sizes = Arc::default();
+            let size = tokio::spawn(metrics::refresh(
+                "measuring the data directory",
+                MEASURE_EVERY,
+                Arc::clone(&sizes),
+                {
+                    let config = Arc::clone(&config);
+                    move || DataSizes::measure(&config)
+                },
             ));
             let listener = tokio::net::TcpListener::bind(address)
                 .await
@@ -160,9 +174,14 @@ async fn run(config: Config) -> anyhow::Result<()> {
                 deep: deep_stats,
                 index: Arc::clone(&index),
                 counts,
+                sizes,
             });
             let server = tokio::spawn(async move { axum::serve(listener, router).await });
-            vec![refresh.abort_handle(), server.abort_handle()]
+            vec![
+                count.abort_handle(),
+                size.abort_handle(),
+                server.abort_handle(),
+            ]
         }
         None => Vec::new(),
     };
