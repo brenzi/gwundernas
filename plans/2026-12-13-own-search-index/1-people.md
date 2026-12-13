@@ -2,7 +2,7 @@
 
 ## 1. Problem
 
-Every search of the owner and of the agents depends on the large search engines, which often rate-limit them. An own index answers part of the searches without them.
+Every search of the owner and of the agents depends on the large search engines, which often rate-limit them. An own index answers part of the searches without them. A language model that the owner runs can improve its results; the index works without one.
 
 ## 2. User stories
 
@@ -12,50 +12,26 @@ Every search of the owner and of the agents depends on the large search engines,
 - U4. The owner or an agent adds a site, and its pages become searchable.
 - U5. A site owner who sees the crawler in the logs finds out who runs it, and can exclude it with robots.txt.
 - U6. The owner uses the language models on the index host while the index is built, without noticeable delay.
+- U7. With a language model available, the owner and the agents get better-ordered results; without one, the search still answers.
 
 ## 3. Product surface
 
-- SearXNG: one more engine, named `own`, in the result list and in the engine settings.
-- MCP: unchanged tools; results of `own` are among the results.
+- SearXNG: one more engine, named `gwundernas`, in the result list and in the engine settings.
+- MCP: unchanged tools; results of `gwundernas` are among the results.
 - A public page that describes the crawler and gives a contact.
 - A command on the index host to add a site and to show the state of crawl and index.
 
 ## 4. Flows
 
-```mermaid
-sequenceDiagram
-    participant U as Owner or agent
-    participant S as SearXNG
-    participant Q as Query service
-    participant E as Other engines
-    U->>S: query
-    par
-        S->>Q: query
-        Q->>Q: index, site layer, optional rewrite and rerank
-        Q-->>S: ranked results
-    and
-        S->>E: query
-        E-->>S: results, or a refusal
-    end
-    S-->>U: merged results
-```
+![A search: SearXNG asks gwundernas and the other engines, and merges the results](images/1-01-query-flow.svg)
 
-```mermaid
-flowchart LR
-    seed[Seed list, one download] --> frontier
-    add[Site added by owner or agent] --> frontier
-    frontier[Frontier] --> crawler[Crawler]
-    web[(Web)] --> crawler
-    crawler --> parse[Parse, language filter]
-    parse --> index[Keyword index]
-    parse --> links[Link graph] --> frontier
-    parse --> describe[Describe and embed sites] --> sites[Site layer]
-```
+![Building the index: seed list and added sites, frontier, crawler, parser, keyword index, link graph, site layer](images/1-02-build-flow.svg)
 
 ## 5. Principles and rules
 
 - R1 (U1, U2, U3). The own index is one more engine of SearXNG; the existing engines stay and are asked on every search, as today.
-- R2 (U2). The query service answers within 5 seconds; without a loaded model it answers from the keyword index alone.
+- R2 (U2, U7). The query service answers within 5 seconds; without a loaded model it answers from the keyword index alone.
+- R11 (U7). Language models are optional: they rewrite queries, reorder results and describe sites; every function has a path without them.
 - R3 (U2, U6). Only models that stay loaded on the index host take part in a query.
 - R4 (U1, U2). Everything new runs on one host, the index host; SearXNG stays where it runs.
 - R5 (U1, U2). The index keeps a title and a short excerpt of each page, not its text; the best pages are fetched at query time.
@@ -67,28 +43,7 @@ flowchart LR
 
 ## 6. System design
 
-```mermaid
-flowchart TB
-    subgraph front[SearXNG host]
-        searxng[SearXNG] --- mcp[MCP server]
-    end
-    subgraph host[Index host]
-        query[Query service]
-        index[(Keyword index)]
-        sites[(Site layer)]
-        crawler[Crawler] --> builder[Parser and indexer] --> index
-        builder --> describer[Site describer] --> sites
-        query --> index
-        query --> sites
-        query --> models[Language models: rewrite, embed, rerank]
-        describer --> models
-        query --> fetch[Live fetch]
-    end
-    searxng --> query
-    searxng --> others[Other engines]
-    crawler --> web[(Web)]
-    fetch --> web
-```
+![Components on the SearXNG host and on the index host](images/1-03-system.svg)
 
 ## 7. Core types
 
