@@ -14,6 +14,19 @@ pub struct Config {
     pub api_token_file: Option<PathBuf>,
     pub crawl: CrawlConfig,
     pub index: IndexConfig,
+    pub rerank: RerankConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RerankConfig {
+    pub url: Option<String>,
+    pub model: String,
+    pub api_key_file: Option<PathBuf>,
+    pub candidates: usize,
+    pub passage_chars: usize,
+    pub fetch_timeout_ms: u64,
+    pub deadline_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,6 +77,21 @@ impl Default for Config {
             api_token_file: None,
             crawl: CrawlConfig::default(),
             index: IndexConfig::default(),
+            rerank: RerankConfig::default(),
+        }
+    }
+}
+
+impl Default for RerankConfig {
+    fn default() -> Self {
+        RerankConfig {
+            url: None,
+            model: "rerank".into(),
+            api_key_file: None,
+            candidates: 20,
+            passage_chars: 1200,
+            fetch_timeout_ms: 2500,
+            deadline_ms: 4500,
         }
     }
 }
@@ -106,16 +134,11 @@ impl Config {
     }
 
     pub fn api_token(&self) -> anyhow::Result<Option<String>> {
-        self.api_token_file
-            .as_ref()
-            .map(|path| {
-                let token = std::fs::read_to_string(path)
-                    .with_context(|| format!("reading {}", path.display()))?;
-                let token = token.trim();
-                anyhow::ensure!(!token.is_empty(), "{} is empty", path.display());
-                Ok(token.to_string())
-            })
-            .transpose()
+        read_secret(self.api_token_file.as_deref())
+    }
+
+    pub fn rerank_key(&self) -> anyhow::Result<Option<String>> {
+        read_secret(self.rerank.api_key_file.as_deref())
     }
 
     pub fn user_agent(&self) -> String {
@@ -142,6 +165,17 @@ impl Scheme {
             Scheme::Http => "http",
         }
     }
+}
+
+fn read_secret(path: Option<&Path>) -> anyhow::Result<Option<String>> {
+    path.map(|path| {
+        let secret =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let secret = secret.trim();
+        anyhow::ensure!(!secret.is_empty(), "{} is empty", path.display());
+        Ok(secret.to_string())
+    })
+    .transpose()
 }
 
 impl CrawlConfig {

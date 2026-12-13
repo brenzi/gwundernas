@@ -211,11 +211,26 @@ impl SearchIndex {
         page: usize,
     ) -> anyhow::Result<Vec<SearchResult>> {
         let page = page.max(1);
-        if page > MAX_PAGE || text.trim().is_empty() {
+        if page > MAX_PAGE {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .top(text, language, page * PAGE_SIZE)?
+            .into_iter()
+            .skip((page - 1) * PAGE_SIZE)
+            .collect())
+    }
+
+    pub fn top(
+        &self,
+        text: &str,
+        language: Option<Language>,
+        wanted: usize,
+    ) -> anyhow::Result<Vec<SearchResult>> {
+        if text.trim().is_empty() {
             return Ok(Vec::new());
         }
         let searcher = self.reader.searcher();
-        let wanted = page * PAGE_SIZE;
         let conjunction = self.query(text, language, true);
         let query = if searcher.search(&conjunction, &tantivy::collector::Count)? > 0 {
             conjunction
@@ -226,7 +241,7 @@ impl SearchIndex {
         let mut per_host: HashMap<String, usize> = HashMap::new();
         let mut results = Vec::new();
         let mut examined = 0;
-        let mut limit = page * CANDIDATES_PER_PAGE;
+        let mut limit = (wanted / PAGE_SIZE).max(1) * CANDIDATES_PER_PAGE;
         loop {
             let hits = searcher.search(&query, &self.ranked(limit))?;
             let exhausted = hits.len() < limit;
@@ -256,11 +271,8 @@ impl SearchIndex {
             }
             limit = (limit * 4).min(MAX_CANDIDATES);
         }
-        Ok(results
-            .into_iter()
-            .skip(wanted - PAGE_SIZE)
-            .take(PAGE_SIZE)
-            .collect())
+        results.truncate(wanted);
+        Ok(results)
     }
 
     fn ranked(

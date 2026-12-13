@@ -1,6 +1,7 @@
 pub mod api;
 pub mod config;
 pub mod crawl;
+pub mod deep;
 pub mod index;
 pub mod metrics;
 pub mod page;

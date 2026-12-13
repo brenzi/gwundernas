@@ -12,6 +12,7 @@ use axum::routing::get;
 
 use crate::api::SearchStats;
 use crate::crawl::{Stats, Totals};
+use crate::deep::DeepStats;
 use crate::index::SearchIndex;
 use crate::store::{Counts, Store};
 
@@ -19,6 +20,7 @@ use crate::store::{Counts, Store};
 pub struct Metrics {
     pub crawl: Arc<Stats>,
     pub search: Arc<SearchStats>,
+    pub deep: Arc<DeepStats>,
     pub index: Arc<SearchIndex>,
     pub counts: Arc<RwLock<Option<Counts>>>,
 }
@@ -134,7 +136,35 @@ impl Metrics {
                 self.search.search_ms.load(Ordering::Relaxed) as f64 / 1000.0,
             ),
         ];
-        for (name, help, total) in counters {
+        let deep = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed) as f64;
+        let deep_counters = [
+            (
+                "gwundernas_deep_searches_total",
+                "Deep searches answered.",
+                deep(&self.deep.searches),
+            ),
+            (
+                "gwundernas_deep_search_seconds_total",
+                "Time spent answering deep searches.",
+                deep(&self.deep.search_ms) / 1000.0,
+            ),
+            (
+                "gwundernas_live_fetches_total",
+                "Pages fetched for deep searches.",
+                deep(&self.deep.fetches),
+            ),
+            (
+                "gwundernas_live_fetch_failures_total",
+                "Pages of deep searches that could not be fetched in time.",
+                deep(&self.deep.fetch_failures),
+            ),
+            (
+                "gwundernas_rerank_failures_total",
+                "Deep searches answered in keyword order, because the reranker failed or was late.",
+                deep(&self.deep.rerank_failures),
+            ),
+        ];
+        for (name, help, total) in counters.into_iter().chain(deep_counters) {
             family(&mut out, name, "counter", help);
             value(&mut out, name, "", total);
         }
@@ -190,6 +220,7 @@ mod tests {
         let metrics = Metrics {
             crawl: Arc::new(Stats::default()),
             search: Arc::new(SearchStats::default()),
+            deep: Arc::new(DeepStats::default()),
             index: Arc::new(SearchIndex::in_memory().unwrap()),
             counts: Arc::new(RwLock::new(Some(counts))),
         };

@@ -17,6 +17,15 @@ schemes = ["https", "http"]
 allow_private_addresses = false
 address_family = "ipv4"
 
+[rerank]
+# url = "http://127.0.0.1:8080/v1/rerank"
+model = "rerank"
+# api_key_file = "/run/secrets/model-key"
+candidates = 20
+passage_chars = 1200
+fetch_timeout_ms = 2500
+deadline_ms = 4500
+
 [index]
 writer_memory_mb = 512
 commit_secs = 60

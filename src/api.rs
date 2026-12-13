@@ -8,6 +8,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use crate::deep::DeepSearch;
 use crate::index::{SearchIndex, SearchResult};
 use crate::page::Language;
 use crate::store::{Counts, Store};
@@ -18,6 +19,7 @@ pub struct Api {
     pub store: Arc<Store>,
     pub token: Option<String>,
     pub stats: Arc<SearchStats>,
+    pub deep: Option<Arc<DeepSearch>>,
 }
 
 #[derive(Debug, Default)]
@@ -32,6 +34,7 @@ struct SearchParams {
     q: String,
     page: Option<usize>,
     lang: Option<String>,
+    mode: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,6 +106,21 @@ async fn search(
 ) -> Result<Json<SearchResponse>, Failure> {
     let language = params.lang.as_deref().and_then(Language::from_code);
     let page = params.page.unwrap_or(1);
+    let deep = api
+        .deep
+        .clone()
+        .filter(|_| params.mode.as_deref() == Some("deep"));
+    if let Some(deep) = deep {
+        let results = if page > 1 {
+            Vec::new()
+        } else {
+            deep.search(&params.q, language).await.map_err(internal)?
+        };
+        return Ok(Json(SearchResponse {
+            query: params.q,
+            results,
+        }));
+    }
     let query = params.q.clone();
     let stats = Arc::clone(&api.stats);
     let started = std::time::Instant::now();

@@ -33,11 +33,36 @@ Every setting has a default; [`gwundernas.example.toml`](gwundernas.example.toml
 | route | response |
 |---|---|
 | `GET /search?q=<query>&page=<n>&lang=<en, de or all>` | `{"query": …, "results": [{"url", "title", "content", "score"}]}`, 10 per page |
+| `GET /search?q=<query>&mode=deep` | the same shape: the best keyword results, fetched again and ordered by a reranking model, one page |
 | `GET /status` | indexed documents, hosts and URLs by state |
 | `POST /sites` `{"hosts": [...]}` | adds sites |
 | `GET /healthz` | `ok` |
 
 With `api_token_file` set, every route except `/healthz` requires `Authorization: Bearer <token>`.
+
+## Deep search
+
+With `[rerank] url` set to a reranking endpoint such as llama.cpp's `/v1/rerank` with a model like bge-reranker-v2-m3, `mode=deep` fetches the best keyword results again, picks the passage of each page richest in the query's words, and orders them by the reranker's relevance score. Pages that are gone drop out; if the reranker fails or misses `deadline_ms`, the results come back in keyword order. A second SearXNG engine reaches it:
+
+```yaml
+  - name: gwundernas-ai
+    engine: json_engine
+    shortcut: gwai
+    disabled: true
+    categories: [general]
+    paging: false
+    lang_all: all
+    search_url: https://<host>/search?q={query}&lang={lang}&mode=deep
+    headers:
+      Authorization: Bearer <token>
+    results_query: results
+    url_query: url
+    title_query: title
+    content_query: content
+    timeout: 5.0
+```
+
+`disabled: true` keeps it out of ordinary searches; `!gwai <query>` selects it.
 
 ## Metrics
 

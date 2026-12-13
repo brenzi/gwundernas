@@ -256,7 +256,7 @@ pub fn download_client(config: &Config) -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
-fn crawl_client(config: &Config) -> anyhow::Result<reqwest::Client> {
+pub fn crawl_client(config: &Config) -> anyhow::Result<reqwest::Client> {
     let builder = base_client(config)
         .timeout(Duration::from_secs(config.crawl.timeout_secs))
         .pool_max_idle_per_host(1);

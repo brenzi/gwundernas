@@ -433,6 +433,7 @@ async fn serves_the_api_behind_a_token() {
         store: crawl.store,
         token: Some("secret".into()),
         stats: Arc::default(),
+        deep: None,
     }))
     .await;
     let client = reqwest::Client::new();
@@ -630,11 +631,13 @@ async fn exposes_crawl_and_search_metrics() {
         store: Arc::clone(&crawl.store),
         token: None,
         stats: Arc::clone(&search),
+        deep: None,
     }))
     .await;
     let metrics = serve(gwundernas::metrics::router(gwundernas::metrics::Metrics {
         crawl: crawl.stats,
         search,
+        deep: Arc::default(),
         index: crawl.index,
         counts,
     }))
@@ -663,4 +666,108 @@ async fn exposes_crawl_and_search_metrics() {
     assert_eq!(value("gwundernas_documents"), 5.0);
     assert_eq!(value("gwundernas_hosts{state=\"active\"}"), 1.0);
     assert_eq!(value("gwundernas_searches_total"), 1.0);
+}
+
+async fn reranker(delay: Duration) -> String {
+    let app = Router::new().route(
+        "/v1/rerank",
+        axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| async move {
+            tokio::time::sleep(delay).await;
+            let documents = request["documents"].as_array().cloned().unwrap_or_default();
+            let results: Vec<serde_json::Value> = documents
+                .iter()
+                .enumerate()
+                .map(|(index, _)| serde_json::json!({"index": index, "relevance_score": index as f64}))
+                .collect();
+            axum::Json(serde_json::json!({"results": results}))
+        }),
+    );
+    format!("http://{}/v1/rerank", serve(app).await)
+}
+
+fn deep_search(
+    config: &Config,
+    crawl: &Crawl,
+    rerank_url: String,
+    deadline_ms: u64,
+) -> gwundernas::deep::DeepSearch {
+    let mut config = config.clone();
+    config.rerank.url = Some(rerank_url);
+    config.rerank.deadline_ms = deadline_ms;
+    gwundernas::deep::DeepSearch::new(&config, Arc::clone(&crawl.index), Arc::clone(&crawl.store))
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_orders_by_the_reranker() {
+    let (host, _) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let keyword: Vec<String> = crawl
+        .index
+        .search("exhibit", None, 1)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.url)
+        .collect();
+    assert_eq!(keyword.len(), 2);
+    let deep = deep_search(&config, &crawl, reranker(Duration::ZERO).await, 4500);
+    let results = deep.search("exhibit", None).await.unwrap();
+    let urls: Vec<String> = results.iter().map(|r| r.url.clone()).collect();
+    assert_eq!(urls, keyword.iter().rev().cloned().collect::<Vec<_>>());
+    assert!(
+        results
+            .iter()
+            .all(|r| r.content.to_lowercase().contains("exhibit")),
+        "{results:?}"
+    );
+    assert_eq!(deep.stats.fetches.load(Ordering::Relaxed), 2);
+    assert_eq!(deep.stats.rerank_failures.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_drops_vanished_pages() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let deep = deep_search(&config, &crawl, reranker(Duration::ZERO).await, 4500);
+    assert_eq!(deep.search("aword", None).await.unwrap().len(), 1);
+    site.gone.store(true, Ordering::Relaxed);
+    assert!(deep.search("aword", None).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_keeps_keyword_order_when_the_reranker_is_late() {
+    let (host, _) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let keyword: Vec<String> = crawl
+        .index
+        .search("exhibit", None, 1)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.url)
+        .collect();
+    let deep = deep_search(
+        &config,
+        &crawl,
+        reranker(Duration::from_secs(5)).await,
+        1000,
+    );
+    let started = Instant::now();
+    let results = deep.search("exhibit", None).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(1800),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        results.into_iter().map(|r| r.url).collect::<Vec<_>>(),
+        keyword
+    );
+    assert_eq!(deep.stats.rerank_failures.load(Ordering::Relaxed), 1);
 }
