@@ -178,7 +178,16 @@ async fn crawls_english_pages_within_robots_txt() {
     assert_eq!(paths(&crawl.index, "glaciers", &host).len(), 2);
     assert_eq!(paths(&crawl.index, "exhibit", &host), ["/a", "/b"]);
     let found = crawl.index.search("musée", None, 1).unwrap();
-    assert!(found.is_empty(), "{found:?} requests {:?}", site.requests.lock().unwrap().iter().map(|(p, _, _)| p.clone()).collect::<Vec<_>>());
+    assert!(
+        found.is_empty(),
+        "{found:?} requests {:?}",
+        site.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _, _)| p.clone())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         requested(&site, "private/x"),
         0,
