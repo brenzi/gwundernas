@@ -169,14 +169,14 @@ fn value(out: &mut String, name: &str, labels: &str, value: impl std::fmt::Displ
 fn labelled<K: std::fmt::Display, V: std::fmt::Display>(
     out: &mut String,
     name: &str,
-    kind: &str,
+    metric_type: &str,
     help: &str,
     label: &str,
     values: impl IntoIterator<Item = (K, V)>,
 ) {
-    family(out, name, kind, help);
-    for (key, count) in values {
-        value(out, name, &format!("{{{label}=\"{key}\"}}"), count);
+    family(out, name, metric_type, help);
+    for (key, sample) in values {
+        value(out, name, &format!("{{{label}=\"{key}\"}}"), sample);
     }
 }
 
