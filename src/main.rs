@@ -145,7 +145,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let metrics_server = match &config.metrics_listen {
         Some(address) => {
             let counts = Arc::default();
-            let count = tokio::spawn(metrics::refresh(
+            let counting = tokio::spawn(metrics::refresh(
                 "counting hosts and URLs",
                 MEASURE_EVERY,
                 Arc::clone(&counts),
@@ -155,8 +155,8 @@ async fn run(config: Config) -> anyhow::Result<()> {
                 },
             ));
             let sizes = Arc::default();
-            let size = tokio::spawn(metrics::refresh(
-                "measuring the data directory",
+            let measuring = tokio::spawn(metrics::refresh(
+                "measuring the index and the crawl state",
                 MEASURE_EVERY,
                 Arc::clone(&sizes),
                 {
@@ -178,8 +178,8 @@ async fn run(config: Config) -> anyhow::Result<()> {
             });
             let server = tokio::spawn(async move { axum::serve(listener, router).await });
             vec![
-                count.abort_handle(),
-                size.abort_handle(),
+                counting.abort_handle(),
+                measuring.abort_handle(),
                 server.abort_handle(),
             ]
         }

@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::Router;
 use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
@@ -29,7 +30,7 @@ pub struct Metrics {
     pub sizes: Arc<RwLock<Option<DataSizes>>>,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataSizes {
     pub index: u64,
     pub state: u64,
@@ -37,23 +38,25 @@ pub struct DataSizes {
 
 impl DataSizes {
     pub fn measure(config: &Config) -> anyhow::Result<DataSizes> {
+        let index = config.index_path();
+        let index =
+            directory_bytes(&index).with_context(|| format!("measuring {}", index.display()))?;
         let state = ["", "-wal", "-shm"]
             .into_iter()
             .map(|suffix| {
                 let mut path = config.state_path().into_os_string();
                 path.push(suffix);
-                file_bytes(Path::new(&path))
+                let path = PathBuf::from(path);
+                file_bytes(std::fs::metadata(&path))
+                    .with_context(|| format!("measuring {}", path.display()))
             })
-            .sum::<io::Result<u64>>()?;
-        Ok(DataSizes {
-            index: directory_bytes(&config.index_path())?,
-            state,
-        })
+            .sum::<anyhow::Result<u64>>()?;
+        Ok(DataSizes { index, state })
     }
 }
 
-fn file_bytes(path: &Path) -> io::Result<u64> {
-    match std::fs::metadata(path) {
+fn file_bytes(metadata: io::Result<std::fs::Metadata>) -> io::Result<u64> {
+    match metadata {
         Ok(metadata) => Ok(metadata.len()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(error),
@@ -61,13 +64,17 @@ fn file_bytes(path: &Path) -> io::Result<u64> {
 }
 
 fn directory_bytes(path: &Path) -> io::Result<u64> {
-    std::fs::read_dir(path)?
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    entries
         .map(|entry| {
-            let path = entry?.path();
-            if path.is_dir() {
-                directory_bytes(&path)
-            } else {
-                file_bytes(&path)
+            let entry = entry?;
+            match entry.metadata() {
+                Ok(metadata) if metadata.is_dir() => directory_bytes(&entry.path()),
+                metadata => file_bytes(metadata),
             }
         })
         .sum()
@@ -90,7 +97,7 @@ pub async fn refresh<T: Send + Sync + 'static>(
     what: &'static str,
     every: Duration,
     into: Arc<RwLock<Option<T>>>,
-    measure: impl Fn() -> anyhow::Result<T> + Clone + Send + 'static,
+    measure: impl FnOnce() -> anyhow::Result<T> + Clone + Send + 'static,
 ) {
     let mut ticker = tokio::time::interval(every);
     loop {
@@ -340,6 +347,10 @@ mod tests {
             data_dir: data.path().to_path_buf(),
             ..Config::default()
         };
+        assert_eq!(
+            DataSizes::measure(&config).unwrap(),
+            DataSizes { index: 0, state: 0 }
+        );
         let segments = config.index_path().join("segments");
         std::fs::create_dir_all(&segments).unwrap();
         std::fs::write(config.index_path().join("meta.json"), [0; 10]).unwrap();
@@ -354,5 +365,33 @@ mod tests {
                 state: 10
             }
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_the_last_measurement() {
+        let slot = Arc::new(RwLock::new(None));
+        let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let measure = {
+            let calls = Arc::clone(&calls);
+            move || match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(7),
+                _ => Err(anyhow::anyhow!("unavailable")),
+            }
+        };
+        let refreshing = tokio::spawn(refresh(
+            "testing",
+            Duration::from_millis(10),
+            Arc::clone(&slot),
+            measure,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while calls.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        refreshing.abort();
+        assert_eq!(*slot.read().unwrap(), Some(7));
     }
 }
