@@ -149,6 +149,14 @@ impl Store {
         Ok(f(&mut connection)?)
     }
 
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> anyhow::Result<T> {
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| anyhow::anyhow!("state database reader lock poisoned"))?;
+        Ok(f(&reader)?)
+    }
+
     pub fn insert_hosts(&self, hosts: &[(String, f32)], source: Source) -> anyhow::Result<usize> {
         self.with(|c| {
             let transaction = c.transaction()?;
@@ -232,7 +240,7 @@ impl Store {
     }
 
     pub fn robots(&self, host: &str) -> anyhow::Result<Option<CachedRobots>> {
-        self.with(|c| {
+        self.read(|c| {
             c.query_row(
                 "SELECT text, fetched FROM robots WHERE host = ?1",
                 params![host],
@@ -434,12 +442,7 @@ impl Store {
     }
 
     pub fn counts(&self) -> anyhow::Result<Counts> {
-        let reader = self
-            .reader
-            .lock()
-            .map_err(|_| anyhow::anyhow!("state database reader lock poisoned"))?;
-        let c = &*reader;
-        {
+        self.read(|c| {
             let group = |sql: &str| -> rusqlite::Result<HashMap<String, i64>> {
                 let mut select = c.prepare(sql)?;
                 let rows = select.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -449,7 +452,7 @@ impl Store {
                 hosts: group("SELECT state, count(*) FROM hosts GROUP BY state")?,
                 urls: group("SELECT state, count(*) FROM urls GROUP BY state")?,
             })
-        }
+        })
     }
 }
 

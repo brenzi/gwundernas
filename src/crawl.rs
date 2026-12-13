@@ -9,11 +9,12 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use texting_robots::Robot;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use url::{Host, Url};
 
 use crate::config::{AddressFamily, Config};
 use crate::index::{Document, IndexOp};
-use crate::page::{self, host_key};
+use crate::page::{self, Parsed, host_key};
 use crate::store::{DueUrl, HostState, Source, Store, UrlState};
 
 const ROBOTS_MAX_AGE_SECS: i64 = 86_400;
@@ -31,6 +32,7 @@ const IDLE_HORIZON_SECS: i64 = 10;
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 5;
 const ROBOT_NAME: &str = "gwundernas";
+const TURNS_KEPT: usize = 10_000;
 
 #[derive(Default)]
 pub struct Stats {
@@ -58,8 +60,8 @@ pub struct Totals {
 
 impl Stats {
     fn add_request_time(&self, started: std::time::Instant) {
-        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.request_ms.fetch_add(elapsed, Ordering::Relaxed);
+        self.request_ms
+            .fetch_add(crate::elapsed_ms(started), Ordering::Relaxed);
     }
 
     fn add_response(&self, status: u16, bytes: usize) {
@@ -100,11 +102,18 @@ pub struct IndexerStopped;
 pub struct Crawler {
     config: Arc<Config>,
     store: Arc<Store>,
-    client: reqwest::Client,
+    pub fetcher: Arc<Fetcher>,
     index: mpsc::Sender<IndexOp>,
     schedule: Mutex<Schedule>,
+}
+
+pub struct Fetcher {
+    config: Arc<Config>,
+    store: Arc<Store>,
+    client: reqwest::Client,
     last_response: AtomicI64,
     parses: tokio::sync::Semaphore,
+    turns: Mutex<HashMap<String, Instant>>,
     pub stats: Arc<Stats>,
 }
 
@@ -115,14 +124,14 @@ struct Schedule {
     empty_until: i64,
 }
 
-enum Robots {
+pub(crate) enum Robots {
     Rules(Box<Robot>),
     Unparseable,
     Unavailable,
     Unreachable,
 }
 
-enum Fetched {
+pub(crate) enum Fetched {
     Page {
         url: Url,
         status: u16,
@@ -132,9 +141,16 @@ enum Fetched {
     Refused {
         url: Url,
         status: u16,
-        retry_after: Option<i64>,
+    },
+    BackOff {
+        until: i64,
     },
     Unreachable,
+}
+
+pub(crate) enum Turn {
+    Claimed(Instant),
+    Busy(Instant),
 }
 
 struct Visit {
@@ -256,7 +272,7 @@ pub fn download_client(config: &Config) -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
-pub fn crawl_client(config: &Config) -> anyhow::Result<reqwest::Client> {
+fn crawl_client(config: &Config) -> anyhow::Result<reqwest::Client> {
     let builder = base_client(config)
         .timeout(Duration::from_secs(config.crawl.timeout_secs))
         .pool_max_idle_per_host(1);
@@ -287,6 +303,14 @@ fn next_visit_secs(delay: Duration) -> i64 {
     }
 }
 
+fn unix_seconds(at: Instant) -> i64 {
+    now() + seconds(at.saturating_duration_since(Instant::now()))
+}
+
+fn instant(unix_seconds: i64) -> Instant {
+    Instant::now() + Duration::from_secs(u64::try_from(unix_seconds - now()).unwrap_or_default())
+}
+
 impl Crawler {
     pub fn new(
         config: Arc<Config>,
@@ -294,16 +318,11 @@ impl Crawler {
         index: mpsc::Sender<IndexOp>,
     ) -> anyhow::Result<Crawler> {
         Ok(Crawler {
-            client: crawl_client(&config)?,
+            fetcher: Arc::new(Fetcher::new(Arc::clone(&config), Arc::clone(&store))?),
             config,
             store,
             index,
             schedule: Mutex::new(Schedule::default()),
-            last_response: AtomicI64::new(0),
-            parses: tokio::sync::Semaphore::new(
-                std::thread::available_parallelism().map_or(4, |cores| cores.get()),
-            ),
-            stats: Arc::default(),
         })
     }
 
@@ -344,7 +363,7 @@ impl Crawler {
                 }
                 continue;
             };
-            self.stats.sessions.fetch_add(1, Ordering::Relaxed);
+            self.fetcher.stats.sessions.fetch_add(1, Ordering::Relaxed);
             let result = self.session(&host, &stop).await;
             self.release(&host);
             if let Err(error) = result {
@@ -423,10 +442,6 @@ impl Crawler {
             .map(|scheme| format!("{}://{host}/", scheme.as_str()))
     }
 
-    fn outage(&self) -> bool {
-        now() - self.last_response.load(Ordering::Relaxed) > OUTAGE_SECS
-    }
-
     async fn exclude(&self, host: &str) -> anyhow::Result<()> {
         self.store.set_host_state(host, HostState::Excluded)?;
         self.send(IndexOp::DeleteHost(host.to_string())).await
@@ -449,7 +464,7 @@ impl Crawler {
             self.exclude(host).await?;
             return Ok(());
         }
-        let robot = match self.robots(host).await? {
+        let robot = match self.fetcher.robots(host).await? {
             Robots::Rules(robot) => robot,
             Robots::Unparseable => {
                 self.exclude(host).await?;
@@ -459,7 +474,7 @@ impl Crawler {
                 store.postpone_host(host, now() + RETRY_SECS)?;
                 return Ok(());
             }
-            Robots::Unreachable if self.outage() => {
+            Robots::Unreachable if self.fetcher.outage() => {
                 store.postpone_host(host, now() + OUTAGE_WAIT_SECS)?;
                 return Ok(());
             }
@@ -471,11 +486,7 @@ impl Crawler {
                 return Ok(());
             }
         };
-        let delay = robot
-            .delay
-            .map(|seconds| Duration::from_secs_f32(seconds.clamp(0.0, MAX_CRAWL_DELAY_SECS)))
-            .unwrap_or_default()
-            .max(crawl.host_delay());
+        let delay = self.fetcher.delay(&robot);
         if !store.has_urls(host)? {
             if !robot.allowed("/") {
                 self.exclude(host).await?;
@@ -488,22 +499,27 @@ impl Crawler {
         let mut links: HashMap<String, u32> = HashMap::new();
         let mut earliest = now() + seconds(delay);
         let mut stop = stop.clone();
-        for (position, due) in store
-            .due_urls(host, now(), crawl.session_pages)?
-            .into_iter()
-            .enumerate()
-        {
-            if position > 0 {
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = stop.changed() => break,
+        for due in store.due_urls(host, now(), crawl.session_pages)? {
+            if !robot.allowed(&due.url) {
+                self.skip(&due, None, None).await?;
+                continue;
+            }
+            let start = match self.fetcher.claim_turn(host, delay, delay) {
+                Turn::Claimed(start) => start,
+                Turn::Busy(free) => {
+                    earliest = earliest.max(unix_seconds(free));
+                    break;
                 }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep_until(start) => {}
+                _ = stop.changed() => break,
             }
             if *stop.borrow() {
                 break;
             }
             let visit = self
-                .visit(host, row.rank, state, &robot, &due, &mut links)
+                .visit(host, row.rank, state, delay, &due, &mut links)
                 .await?;
             state = visit.state;
             if let Some(until) = visit.back_off {
@@ -521,59 +537,6 @@ impl Crawler {
             now() + crawl.recrawl_secs(),
         )?;
         Ok(())
-    }
-
-    async fn robots(&self, host: &str) -> anyhow::Result<Robots> {
-        let text = match self.store.robots(host)? {
-            Some(cached) if now() - cached.fetched < ROBOTS_MAX_AGE_SECS => cached.text,
-            _ => {
-                let mut response = None;
-                for scheme in &self.config.crawl.schemes {
-                    let url = format!("{}://{host}/robots.txt", scheme.as_str());
-                    self.stats.robots.fetch_add(1, Ordering::Relaxed);
-                    let started = std::time::Instant::now();
-                    let sent = self.client.get(&url).send().await;
-                    self.stats.add_request_time(started);
-                    match sent {
-                        Ok(answer) => {
-                            response = Some(answer);
-                            break;
-                        }
-                        Err(error) => tracing::debug!(url, "robots.txt unreachable: {error}"),
-                    }
-                }
-                let Some(response) = response else {
-                    return Ok(Robots::Unreachable);
-                };
-                self.last_response.store(now(), Ordering::Relaxed);
-                let status = response.status();
-                if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    return Ok(Robots::Unavailable);
-                }
-                let text = if status.is_success() {
-                    match read_capped(response, ROBOTS_MAX_BYTES).await {
-                        Ok(body) => {
-                            self.stats
-                                .response_bytes
-                                .fetch_add(body.len() as u64, Ordering::Relaxed);
-                            String::from_utf8_lossy(&body).into_owned()
-                        }
-                        Err(error) => {
-                            tracing::debug!(host, "robots.txt body failed: {error}");
-                            return Ok(Robots::Unavailable);
-                        }
-                    }
-                } else {
-                    String::new()
-                };
-                self.store.set_robots(host, &text, now())?;
-                text
-            }
-        };
-        Ok(match Robot::new(ROBOT_NAME, text.as_bytes()) {
-            Ok(robot) => Robots::Rules(Box::new(robot)),
-            Err(_) => Robots::Unparseable,
-        })
     }
 
     async fn skip(
@@ -600,7 +563,7 @@ impl Crawler {
         host: &str,
         rank: f32,
         state: HostState,
-        robot: &Robot,
+        delay: Duration,
         due: &DueUrl,
         links: &mut HashMap<String, u32>,
     ) -> anyhow::Result<Visit> {
@@ -613,26 +576,13 @@ impl Crawler {
                 back_off: None,
             })
         };
-        if !robot.allowed(&due.url) {
-            self.skip(due, None, None).await?;
-            return stay(state);
-        }
-        let fetched = self.fetch(&due.url).await?;
-        self.stats.fetched.fetch_add(1, Ordering::Relaxed);
+        let fetched = self.fetcher.fetch(host, &due.url, delay).await;
         let (url, status, html, robots_header) = match fetched {
             Fetched::Unreachable => {
-                self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                self.fetcher.stats.failed.fetch_add(1, Ordering::Relaxed);
                 return self.unreachable(host, state, due).await;
             }
-            Fetched::Refused {
-                status,
-                retry_after,
-                ..
-            } if status == 429 || status == 503 => {
-                let until = now()
-                    + retry_after
-                        .unwrap_or(RETRY_SECS)
-                        .clamp(MIN_BACK_OFF_SECS, MAX_BACK_OFF_SECS);
+            Fetched::BackOff { until } => {
                 store.requeue_url(&due.url, host, due.depth, until)?;
                 return Ok(Visit {
                     state,
@@ -640,10 +590,10 @@ impl Crawler {
                 });
             }
             Fetched::Refused { status, .. } if status >= 500 => {
-                self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                self.fetcher.stats.failed.fetch_add(1, Ordering::Relaxed);
                 return self.unreachable(host, state, due).await;
             }
-            Fetched::Refused { url, status, .. } => {
+            Fetched::Refused { url, status } => {
                 self.skip(due, Some(status), Some(&url)).await?;
                 if pending_root {
                     self.exclude(host).await?;
@@ -671,11 +621,7 @@ impl Crawler {
             }
             return stay(state);
         }
-        let parsed = {
-            let _permit = self.parses.acquire().await?;
-            let url = url.clone();
-            tokio::task::spawn_blocking(move || page::parse(&html, &url, &robots_header)).await?
-        };
+        let parsed = self.fetcher.parse(html, &url, robots_header).await?;
         let language = parsed.language();
         let state = match (state, language) {
             (HostState::Pending, Some(_)) => {
@@ -735,7 +681,7 @@ impl Crawler {
             rank,
         }))
         .await?;
-        self.stats.indexed.fetch_add(1, Ordering::Relaxed);
+        self.fetcher.stats.indexed.fetch_add(1, Ordering::Relaxed);
         store.set_url_state(
             &due.url,
             UrlState::Fetched,
@@ -752,7 +698,7 @@ impl Crawler {
         due: &DueUrl,
     ) -> anyhow::Result<Visit> {
         let store = &self.store;
-        if self.outage() {
+        if self.fetcher.outage() {
             let until = now() + OUTAGE_WAIT_SECS;
             store.requeue_url(&due.url, host, due.depth, until)?;
             return Ok(Visit {
@@ -796,15 +742,143 @@ impl Crawler {
             back_off: Some(until),
         })
     }
+}
 
-    async fn fetch(&self, url: &str) -> anyhow::Result<Fetched> {
+impl Fetcher {
+    pub fn new(config: Arc<Config>, store: Arc<Store>) -> anyhow::Result<Fetcher> {
+        Ok(Fetcher {
+            client: crawl_client(&config)?,
+            config,
+            store,
+            last_response: AtomicI64::new(0),
+            parses: tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(4, |cores| cores.get()),
+            ),
+            turns: Mutex::default(),
+            stats: Arc::default(),
+        })
+    }
+
+    fn outage(&self) -> bool {
+        now() - self.last_response.load(Ordering::Relaxed) > OUTAGE_SECS
+    }
+
+    pub(crate) fn admits(&self, url: &Url) -> bool {
+        AddressPolicy::of(&self.config).admits_url(url)
+    }
+
+    pub(crate) fn delay(&self, robot: &Robot) -> Duration {
+        robot
+            .delay
+            .map(|seconds| Duration::from_secs_f32(seconds.clamp(0.0, MAX_CRAWL_DELAY_SECS)))
+            .unwrap_or_default()
+            .max(self.config.crawl.host_delay())
+    }
+
+    fn turns(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        self.turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn is_free(&self, host: &str) -> bool {
+        self.turns()
+            .get(host)
+            .is_none_or(|free| *free <= Instant::now())
+    }
+
+    pub(crate) fn claim_turn(&self, host: &str, delay: Duration, wait: Duration) -> Turn {
+        let now = Instant::now();
+        let mut turns = self.turns();
+        let free = turns.get(host).map_or(now, |free| (*free).max(now));
+        if free > now + wait {
+            return Turn::Busy(free);
+        }
+        let timeout = Duration::from_secs(self.config.crawl.timeout_secs);
+        turns.insert(host.to_string(), free + timeout + delay);
+        if turns.len() > TURNS_KEPT {
+            turns.retain(|_, free| *free > now);
+        }
+        Turn::Claimed(free)
+    }
+
+    fn back_off(&self, host: &str) {
+        let until = instant(now() + RETRY_SECS);
+        let mut turns = self.turns();
+        let free = turns.entry(host.to_string()).or_insert(until);
+        *free = (*free).max(until);
+    }
+
+    pub(crate) async fn robots(&self, host: &str) -> anyhow::Result<Robots> {
+        let text = match self.store.robots(host)? {
+            Some(cached) if now() - cached.fetched < ROBOTS_MAX_AGE_SECS => cached.text,
+            _ => {
+                let mut response = None;
+                for scheme in &self.config.crawl.schemes {
+                    let url = format!("{}://{host}/robots.txt", scheme.as_str());
+                    self.stats.robots.fetch_add(1, Ordering::Relaxed);
+                    let started = std::time::Instant::now();
+                    let sent = self.client.get(&url).send().await;
+                    self.stats.add_request_time(started);
+                    match sent {
+                        Ok(answer) => {
+                            response = Some(answer);
+                            break;
+                        }
+                        Err(error) => tracing::debug!(url, "robots.txt unreachable: {error}"),
+                    }
+                }
+                let Some(response) = response else {
+                    return Ok(Robots::Unreachable);
+                };
+                self.last_response.store(now(), Ordering::Relaxed);
+                let status = response.status();
+                if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    self.back_off(host);
+                    return Ok(Robots::Unavailable);
+                }
+                let text = if status.is_success() {
+                    match read_capped(response, ROBOTS_MAX_BYTES).await {
+                        Ok(body) => {
+                            self.stats
+                                .response_bytes
+                                .fetch_add(body.len() as u64, Ordering::Relaxed);
+                            String::from_utf8_lossy(&body).into_owned()
+                        }
+                        Err(error) => {
+                            tracing::debug!(host, "robots.txt body failed: {error}");
+                            self.back_off(host);
+                            return Ok(Robots::Unavailable);
+                        }
+                    }
+                } else {
+                    String::new()
+                };
+                self.store.set_robots(host, &text, now())?;
+                text
+            }
+        };
+        Ok(match Robot::new(ROBOT_NAME, text.as_bytes()) {
+            Ok(robot) => Robots::Rules(Box::new(robot)),
+            Err(_) => Robots::Unparseable,
+        })
+    }
+
+    pub(crate) async fn fetch(&self, host: &str, url: &str, delay: Duration) -> Fetched {
         let started = std::time::Instant::now();
-        let fetched = self.fetch_page(url).await;
+        let fetched = self.request(url).await;
+        self.stats.fetched.fetch_add(1, Ordering::Relaxed);
         self.stats.add_request_time(started);
+        let free = Instant::now() + delay;
+        let free = match &fetched {
+            Fetched::BackOff { until } => instant(*until).max(free),
+            _ => free,
+        };
+        self.turns().insert(host.to_string(), free);
         fetched
     }
 
-    async fn fetch_page(&self, url: &str) -> anyhow::Result<Fetched> {
+    async fn request(&self, url: &str) -> Fetched {
         let response = match self
             .client
             .get(url)
@@ -815,7 +889,7 @@ impl Crawler {
             Ok(response) => response,
             Err(error) => {
                 tracing::debug!(url, "fetch failed: {error}");
-                return Ok(Fetched::Unreachable);
+                return Fetched::Unreachable;
             }
         };
         self.last_response.store(now(), Ordering::Relaxed);
@@ -827,17 +901,26 @@ impl Crawler {
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string)
         };
+        if status == 429 || status == 503 {
+            self.stats.add_response(status, 0);
+            let wait = header(RETRY_AFTER)
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(RETRY_SECS)
+                .clamp(MIN_BACK_OFF_SECS, MAX_BACK_OFF_SECS);
+            return Fetched::BackOff {
+                until: now() + wait,
+            };
+        }
         let content_type = header(CONTENT_TYPE);
         let html = content_type
             .as_deref()
             .is_some_and(|value| value.to_ascii_lowercase().contains("text/html"));
         if !response.status().is_success() || !html {
             self.stats.add_response(status, 0);
-            return Ok(Fetched::Refused {
+            return Fetched::Refused {
                 url: response.url().clone(),
                 status,
-                retry_after: header(RETRY_AFTER).and_then(|value| value.trim().parse().ok()),
-            });
+            };
         }
         let robots = response
             .headers()
@@ -850,18 +933,29 @@ impl Crawler {
         match read_capped(response, self.config.crawl.max_page_bytes).await {
             Ok(body) => {
                 self.stats.add_response(status, body.len());
-                Ok(Fetched::Page {
+                Fetched::Page {
                     url: final_url,
                     status,
                     html: page::decode(&body, content_type.as_deref()),
                     robots,
-                })
+                }
             }
             Err(error) => {
                 tracing::debug!(url, "body failed: {error}");
-                Ok(Fetched::Unreachable)
+                Fetched::Unreachable
             }
         }
+    }
+
+    pub(crate) async fn parse(
+        &self,
+        html: String,
+        url: &Url,
+        robots: Vec<String>,
+    ) -> anyhow::Result<Parsed> {
+        let _permit = self.parses.acquire().await?;
+        let url = url.clone();
+        Ok(tokio::task::spawn_blocking(move || page::parse(&html, &url, &robots)).await?)
     }
 }
 

@@ -20,7 +20,7 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RerankConfig {
-    pub url: Option<String>,
+    pub url: Option<url::Url>,
     pub model: String,
     pub api_key_file: Option<PathBuf>,
     pub candidates: usize,

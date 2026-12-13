@@ -135,9 +135,10 @@ async fn run(config: Config) -> anyhow::Result<()> {
             result
         }
     });
-    let progress = tokio::spawn(report_progress(Arc::clone(&crawler.stats)));
+    let progress = tokio::spawn(report_progress(Arc::clone(&crawler.fetcher.stats)));
     let search_stats = Arc::new(SearchStats::default());
-    let deep = DeepSearch::new(&config, Arc::clone(&index), Arc::clone(&store))?.map(Arc::new);
+    let deep =
+        DeepSearch::new(&config, Arc::clone(&index), Arc::clone(&crawler.fetcher))?.map(Arc::new);
     let deep_stats = deep
         .as_ref()
         .map_or_else(Arc::default, |deep| Arc::clone(&deep.stats));
@@ -154,7 +155,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
                 .with_context(|| format!("listening on {address}"))?;
             tracing::info!(metrics = address, "serving metrics");
             let router = metrics::router(Metrics {
-                crawl: Arc::clone(&crawler.stats),
+                crawl: Arc::clone(&crawler.fetcher.stats),
                 search: Arc::clone(&search_stats),
                 deep: deep_stats,
                 index: Arc::clone(&index),
