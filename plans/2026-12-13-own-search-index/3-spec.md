@@ -143,6 +143,7 @@ With `metrics_listen` set, a second listener serves `GET /metrics` in Prometheus
 | `gwundernas_searches_total`, `gwundernas_search_seconds_total` | counter |
 | `gwundernas_documents` | gauge |
 | `gwundernas_hosts{state}`, `gwundernas_urls{state}`, counted every 5 minutes | gauge |
+| `gwundernas_data_bytes{part}`: sizes of the files of `index/` and of `state.sqlite` with its WAL and shared-memory files, measured every 5 minutes | gauge |
 
 With `api_token_file` set, every route except `/healthz` requires `Authorization: Bearer <token>`, else 401. An empty token file is refused at start.
 
@@ -218,7 +219,7 @@ Size, measured on synthetic data: about 260 bytes per URL row and 740 bytes per 
 | `deep.rs` | deep search: live fetch, passages, reranker request (section 7a) |
 | `index.rs` | schema, indexer task, search |
 | `api.rs` | HTTP routes, token check |
-| `metrics.rs` | Prometheus text format, counts refreshed every 5 minutes |
+| `metrics.rs` | Prometheus text format, counts and data sizes refreshed every 5 minutes |
 
 Configuration defaults:
 
