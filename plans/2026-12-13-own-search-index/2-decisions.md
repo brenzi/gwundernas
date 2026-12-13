@@ -24,7 +24,7 @@ All decisions were made in conversation on 2026-12-13.
 
 ## Crawler
 
-- D12 (R7, Q4). A named bot with a public contact page, crawling through a VPN.
+- D12 (R7, Q4). A named bot with a public contact page, crawling without a VPN, over IPv4 only.
 
 ## Implementation
 

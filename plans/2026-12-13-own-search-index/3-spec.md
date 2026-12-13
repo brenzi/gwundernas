@@ -63,7 +63,7 @@ Host:
 | any | robots.txt cannot be parsed | Excluded |
 | any | robots.txt unreachable with every scheme | failure counted, Excluded at 3 consecutive failures, next session after 1 h |
 | any | a page is fetched | failure count reset |
-| any | host name is `localhost`, or an address that is not public | Excluded |
+| any | host name is `localhost`, or an address that is not public or not of `address_family` | Excluded |
 | Excluded | `add` by the owner | Pending, its URLs forgotten |
 
 A failure is not counted while no fetch at all has answered for 5 minutes; the URL is then retried after 10 minutes.
@@ -91,7 +91,7 @@ loop:
   if host has no URL: queue root of the first scheme
   for up to session_pages URLs of host, lowest depth first, next_fetch <= now:
     if robots disallows url: Skipped; continue
-    response = GET url, through the resolver that returns public addresses only
+    response = GET url, through the resolver that returns public addresses of address_family only
     page = parse(response), on a blocking thread
     apply URL and host transitions
     queue same-host links while the host has fewer than pages_per_host URLs and depth < max_depth
@@ -196,7 +196,7 @@ Size, measured on synthetic data: about 260 bytes per URL row and 740 bytes per 
 | `store.rs` | SQLite schema and the transitions of section 2 |
 | `seed.rs` | reading the first `top` hosts of a host ranks file, from a path or URL, gzip |
 | `page.rs` | HTML parsing: title, meta description, robots directives of the meta tag and `X-Robots-Tag`, canonical, `hreflang` alternates, links, text, declared character set, language |
-| `crawl.rs` | HTTP client, public address policy, robots.txt, batch claims, workers, sessions |
+| `crawl.rs` | HTTP client, address policy, robots.txt, batch claims, workers, sessions |
 | `index.rs` | schema, indexer task, search |
 | `api.rs` | HTTP routes, token check |
 
@@ -219,6 +219,7 @@ timeout_secs = 20
 recrawl_days = 30
 schemes = ["https", "http"]
 allow_private_addresses = false
+address_family = "any"
 
 [index]
 writer_memory_mb = 512
@@ -227,7 +228,7 @@ commit_secs = 60
 
 256 workers at one request per 5 s fetch about 4.4 million pages a day, 100 million pages in about 23 days, within `recrawl_days`.
 
-User agent: `gwundernas/<version> (+<contact_url>)`. robots.txt rules and meta robots or `X-Robots-Tag` directives for the agent `gwundernas` apply. The crawler ignores proxy variables of the environment; the deployment routes its traffic through a VPN.
+User agent: `gwundernas/<version> (+<contact_url>)`. robots.txt rules and meta robots or `X-Robots-Tag` directives for the agent `gwundernas` apply. The crawler ignores proxy variables of the environment. `address_family` limits connections to IPv4 or IPv6 addresses; the deployment sets `ipv4`.
 
 Search:
 1. Parse the query leniently over the title and body fields of the requested languages, title boosted 3, terms joined by AND; with no hit, terms joined by OR.
@@ -244,7 +245,7 @@ The process runs in a container whose memory and CPU limits are set by the deplo
 | R1, R2 | `crawl::serves_the_api_behind_a_token`: JSON shape, 401 without the token, `lang`, `/status`, `/sites`, `/healthz` |
 | R5 | `index::stores_title_and_excerpt_but_not_body`; `index::delete_removes_a_page`; `crawl::removes_pages_that_disappear` |
 | R6 | `crawl::stops_at_the_page_limit`; `crawl::excludes_a_site_in_another_language`; `crawl::follows_a_german_alternate_of_a_french_root`; `index::finds_english_and_german_stems`; `store::page_budget_counts_every_url` |
-| R7 | `crawl::crawls_english_pages_within_robots_txt`: robots.txt, user agent, external hosts not crawled; `crawl::waits_between_requests_to_a_host`: requests to a host at least the delay apart; `page::reads_directives_exactly_and_from_the_header`; `crawl::backs_off_when_the_root_is_unavailable`; `crawl::postpones_a_host_whose_robots_txt_fails`; `crawl::refuses_private_addresses` |
+| R7 | `crawl::crawls_english_pages_within_robots_txt`: robots.txt, user agent, external hosts not crawled; `crawl::waits_between_requests_to_a_host`: requests to a host at least the delay apart; `page::reads_directives_exactly_and_from_the_header`; `crawl::backs_off_when_the_root_is_unavailable`; `crawl::postpones_a_host_whose_robots_txt_fails`; `crawl::refuses_private_addresses`; `crawl::refuses_addresses_of_another_family` |
 | R9 | `seed`: the first `top` hosts are read, reversed host names restored, header skipped, rank decreasing |
 | section 2 | `store`: exclusion after consecutive failures only, `add` of an excluded host, scheduling without due URLs, requeue of a failed URL; `crawl::moves_a_redirected_root_to_its_target_host` |
 | search | `index`: rank order, at most 2 results per host, full pages despite a dominant host, re-crawl replaces, OR fallback, page clamp |
@@ -255,7 +256,7 @@ The crawl tests run against local HTTP servers started by the test, with `allow_
 ## 8. Order of work
 
 1. This pull request: the specification and the first version: seed, crawl, index, search, API, container image, CI. No language model, no live fetch, no site layer.
-2. Deployment in the owner's infrastructure repository, through the VPN, and SearXNG's engine `gwundernas`.
+2. Deployment in the owner's infrastructure repository, and SearXNG's engine `gwundernas`.
 3. Live fetch and reranking with a resident language model.
 4. Own link graph ranking from `host_links`, and crawling of hosts it discovers.
 5. Site layer.
