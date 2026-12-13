@@ -144,6 +144,7 @@ With `metrics_listen` set, a second listener serves `GET /metrics` in Prometheus
 | `gwundernas_documents` | gauge |
 | `gwundernas_hosts{state}`, `gwundernas_urls{state}`, counted every 5 minutes | gauge |
 | `gwundernas_data_bytes{part}`, measured every 5 minutes: `part="index"` the files under `index/`, `part="state"` `state.sqlite` with its `-wal` and `-shm` files; a missing file counts as 0, and a failed measurement keeps the last value | gauge |
+| `gwundernas_memory_bytes{kind}`, read at each scrape from the process's cgroup v2 (`/proc/self/cgroup`, line `0::<path>`, under `/sys/fs/cgroup`): `kind="total"` `memory.current`, `kind="anon"` and `kind="file"` the fields of `memory.stat`; `gwundernas_memory_limit_bytes`: `memory.max` unless it is `max`; without cgroup v2 both are left out | gauge |
 
 With `api_token_file` set, every route except `/healthz` requires `Authorization: Bearer <token>`, else 401. An empty token file is refused at start.
 
