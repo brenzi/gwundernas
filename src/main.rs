@@ -1,0 +1,185 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use tokio::sync::{mpsc, watch};
+
+use gwundernas::api::{Api, router};
+use gwundernas::config::Config;
+use gwundernas::crawl::{self, Crawler};
+use gwundernas::index::{SearchIndex, run_indexer};
+use gwundernas::page::Language;
+use gwundernas::store::Store;
+use gwundernas::{normalize_hosts, seed};
+
+const DOCUMENT_QUEUE: usize = 1024;
+const PROGRESS_EVERY: Duration = Duration::from_secs(60);
+
+#[derive(Parser)]
+#[command(version, about = "A web crawler and search index for SearXNG")]
+struct Cli {
+    #[arg(long, short, global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Seed {
+        source: String,
+        #[arg(long, default_value_t = 1_000_000)]
+        top: usize,
+    },
+    Add {
+        #[arg(required = true)]
+        hosts: Vec<String>,
+    },
+    Run,
+    Search {
+        #[arg(required = true)]
+        query: Vec<String>,
+        #[arg(long)]
+        lang: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        page: usize,
+    },
+    Status,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let cli = Cli::parse();
+    let config = Config::load(cli.config.as_deref())?;
+    std::fs::create_dir_all(&config.data_dir)
+        .with_context(|| format!("creating {}", config.data_dir.display()))?;
+    match cli.command {
+        Command::Seed { source, top } => seed_hosts(&config, &source, top).await,
+        Command::Add { hosts } => {
+            Store::open(&config.state_path())?.add_hosts(&normalize_hosts(&hosts)?)?;
+            println!("added {} hosts", hosts.len());
+            Ok(())
+        }
+        Command::Run => run(config).await,
+        Command::Search { query, lang, page } => {
+            let index = SearchIndex::open(&config.index_path())?;
+            let language = lang.as_deref().and_then(Language::from_code);
+            for result in index.search(&query.join(" "), language, page)? {
+                println!(
+                    "{:.3}  {}\n       {}\n       {}",
+                    result.score, result.url, result.title, result.content
+                );
+            }
+            Ok(())
+        }
+        Command::Status => {
+            let store = Store::open(&config.state_path())?;
+            let index = SearchIndex::open(&config.index_path())?;
+            let counts = store.counts()?;
+            println!(
+                "{}",
+                serde_json::json!({"documents": index.documents(), "hosts": counts.hosts, "urls": counts.urls})
+            );
+            Ok(())
+        }
+    }
+}
+
+async fn seed_hosts(config: &Config, source: &str, top: usize) -> anyhow::Result<()> {
+    let hosts = if source.starts_with("http://") || source.starts_with("https://") {
+        seed::download(&crawl::client(config)?, source, top).await?
+    } else {
+        let file = std::fs::File::open(source).with_context(|| format!("opening {source}"))?;
+        seed::read(file, source.ends_with(".gz"), top)?
+    };
+    let inserted = Store::open(&config.state_path())?.seed_hosts(&hosts)?;
+    println!("read {} hosts, {inserted} new", hosts.len());
+    Ok(())
+}
+
+async fn run(config: Config) -> anyhow::Result<()> {
+    let config = Arc::new(config);
+    let store = Arc::new(Store::open(&config.state_path())?);
+    let index = Arc::new(SearchIndex::open(&config.index_path())?);
+    let writer = index.writer(config.index.writer_memory_mb)?;
+    let (documents, received) = mpsc::channel(DOCUMENT_QUEUE);
+    let indexer = tokio::spawn(run_indexer(
+        Arc::clone(&index),
+        writer,
+        received,
+        Duration::from_secs(config.index.commit_secs),
+    ));
+    let crawler = Arc::new(Crawler::new(
+        Arc::clone(&config),
+        Arc::clone(&store),
+        documents,
+    )?);
+    let (stop, stopped) = watch::channel(false);
+    let crawling = tokio::spawn(Arc::clone(&crawler).run(stopped.clone(), false));
+    let progress = tokio::spawn(report_progress(Arc::clone(&crawler)));
+    let listener = tokio::net::TcpListener::bind(&config.listen)
+        .await
+        .with_context(|| format!("listening on {}", config.listen))?;
+    tracing::info!(listen = config.listen, "serving");
+    let api = Api {
+        index,
+        store,
+        token: config.api_token()?,
+    };
+    let mut serve_stop = stopped.clone();
+    axum::serve(listener, router(api))
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = stop.send(true);
+            let _ = serve_stop.changed().await;
+        })
+        .await?;
+    progress.abort();
+    crawling.await??;
+    drop(crawler);
+    indexer.await??;
+    tracing::info!("stopped");
+    Ok(())
+}
+
+async fn report_progress(crawler: Arc<Crawler>) {
+    let mut ticker = tokio::time::interval(PROGRESS_EVERY);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let stats = &crawler.stats;
+        tracing::info!(
+            fetched = stats.fetched.swap(0, Ordering::Relaxed),
+            indexed = stats.indexed.swap(0, Ordering::Relaxed),
+            failed = stats.failed.swap(0, Ordering::Relaxed),
+            "last minute"
+        );
+    }
+}
+
+async fn shutdown_signal() {
+    let interrupt = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("installing the SIGTERM handler");
+        tokio::select! {
+            _ = interrupt => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = interrupt.await;
+    }
+}

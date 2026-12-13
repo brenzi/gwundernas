@@ -1,0 +1,72 @@
+# gwundernas
+
+A web crawler and search index that SearXNG asks as one more search engine, beside the large ones. When those refuse a search, its own results remain.
+
+- Crawls the best-ranked English and German sites, starting from Common Crawl's host ranks, and sites you add.
+- Keeps a title, a short excerpt and a keyword index of each page, not the page itself.
+- Answers over HTTP in the shape of SearXNG's `json_engine`.
+
+The plan and its decisions are in [`plans/`](plans/2026-12-13-own-search-index/).
+
+## Commands
+
+```sh
+gwundernas -c gwundernas.toml seed <host-ranks.txt.gz or URL> --top 1000000
+gwundernas -c gwundernas.toml add example.org docs.example.net
+gwundernas -c gwundernas.toml run
+gwundernas -c gwundernas.toml search "alpine glaciers" --lang en
+gwundernas -c gwundernas.toml status
+```
+
+`run` crawls, indexes and serves the API in one process. `seed` reads the first lines of a host ranks file of the [Common Crawl web graph](https://commoncrawl.org/web-graphs), which is sorted by rank, so the top million hosts are about the first 30 MB of the download.
+
+## Configuration
+
+Every setting has a default; [`gwundernas.example.toml`](gwundernas.example.toml) lists them.
+
+## API
+
+| route | response |
+|---|---|
+| `GET /search?q=<query>&page=<n>&lang=<en, de or all>` | `{"query": …, "results": [{"url", "title", "content", "score"}]}`, 10 per page |
+| `GET /status` | indexed documents, hosts and URLs by state |
+| `POST /sites` `{"hosts": [...]}` | adds sites |
+| `GET /healthz` | `ok` |
+
+With `api_token_file` set, every route except `/healthz` requires `Authorization: Bearer <token>`.
+
+## SearXNG
+
+```yaml
+engines:
+  - name: gwundernas
+    engine: json_engine
+    shortcut: gw
+    categories: [general]
+    paging: true
+    lang_all: all
+    search_url: https://<host>/search?q={query}&page={pageno}&lang={lang}
+    headers:
+      Authorization: Bearer <token>
+    results_query: results
+    url_query: url
+    title_query: title
+    content_query: content
+    timeout: 5.0
+```
+
+## Crawler
+
+The crawler identifies itself as `gwundernas/<version> (+https://github.com/brenzi/gwundernas)`, obeys robots.txt for the agent `gwundernas` and its crawl delay, waits at least 5 seconds between requests to one host, and fetches at most 200 pages per site.
+
+## Container
+
+```sh
+docker build -t gwundernas .
+docker run -v gwundernas-data:/data -v ./gwundernas.toml:/etc/gwundernas.toml:ro -p 8090:8090 gwundernas
+docker run --rm -v gwundernas-data:/data -v ./gwundernas.toml:/etc/gwundernas.toml:ro gwundernas --config /etc/gwundernas.toml seed <URL> --top 1000000
+```
+
+## Licence
+
+GPL-3.0, see [LICENSE](LICENSE).

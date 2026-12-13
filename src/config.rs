@@ -1,0 +1,142 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::Context;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub data_dir: PathBuf,
+    pub listen: String,
+    pub contact_url: String,
+    pub api_token_file: Option<PathBuf>,
+    pub crawl: CrawlConfig,
+    pub index: IndexConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CrawlConfig {
+    pub workers: usize,
+    pub host_delay_secs: f32,
+    pub session_pages: u32,
+    pub pages_per_host: u32,
+    pub max_depth: u32,
+    pub max_page_bytes: usize,
+    pub timeout_secs: u64,
+    pub recrawl_days: u32,
+    pub schemes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IndexConfig {
+    pub writer_memory_mb: usize,
+    pub commit_secs: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            data_dir: PathBuf::from("data"),
+            listen: "127.0.0.1:8090".into(),
+            contact_url: "https://github.com/brenzi/gwundernas".into(),
+            api_token_file: None,
+            crawl: CrawlConfig::default(),
+            index: IndexConfig::default(),
+        }
+    }
+}
+
+impl Default for CrawlConfig {
+    fn default() -> Self {
+        CrawlConfig {
+            workers: 64,
+            host_delay_secs: 5.0,
+            session_pages: 10,
+            pages_per_host: 200,
+            max_depth: 5,
+            max_page_bytes: 2_000_000,
+            timeout_secs: 20,
+            recrawl_days: 30,
+            schemes: vec!["https".into(), "http".into()],
+        }
+    }
+}
+
+impl Default for IndexConfig {
+    fn default() -> Self {
+        IndexConfig {
+            writer_memory_mb: 512,
+            commit_secs: 60,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Config> {
+        let Some(path) = path else {
+            return Ok(Config::default());
+        };
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn api_token(&self) -> anyhow::Result<Option<String>> {
+        self.api_token_file
+            .as_ref()
+            .map(|path| {
+                std::fs::read_to_string(path)
+                    .map(|token| token.trim().to_string())
+                    .with_context(|| format!("reading {}", path.display()))
+            })
+            .transpose()
+    }
+
+    pub fn user_agent(&self) -> String {
+        format!(
+            "gwundernas/{} (+{})",
+            env!("CARGO_PKG_VERSION"),
+            self.contact_url
+        )
+    }
+
+    pub fn state_path(&self) -> PathBuf {
+        self.data_dir.join("state.sqlite")
+    }
+
+    pub fn index_path(&self) -> PathBuf {
+        self.data_dir.join("index")
+    }
+}
+
+impl CrawlConfig {
+    pub fn host_delay(&self) -> Duration {
+        Duration::from_secs_f32(self.host_delay_secs)
+    }
+
+    pub fn recrawl_secs(&self) -> i64 {
+        i64::from(self.recrawl_days) * 86_400
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_configuration_parses() {
+        let config: Config = toml::from_str(include_str!("../gwundernas.example.toml")).unwrap();
+        assert_eq!(config.listen, "0.0.0.0:8090");
+        assert_eq!(config.crawl.pages_per_host, 200);
+    }
+
+    #[test]
+    fn empty_configuration_uses_defaults() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.crawl.workers, 64);
+        assert!(config.user_agent().starts_with("gwundernas/"));
+    }
+}
