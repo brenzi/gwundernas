@@ -28,6 +28,15 @@ pub struct CrawlConfig {
     pub recrawl_days: u32,
     pub schemes: Vec<Scheme>,
     pub allow_private_addresses: bool,
+    pub address_family: AddressFamily,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AddressFamily {
+    Any,
+    Ipv4,
+    Ipv6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -70,6 +79,7 @@ impl Default for CrawlConfig {
             recrawl_days: 30,
             schemes: vec![Scheme::Https, Scheme::Http],
             allow_private_addresses: false,
+            address_family: AddressFamily::Any,
         }
     }
 }
@@ -151,6 +161,7 @@ mod tests {
         let config: Config = toml::from_str(include_str!("../gwundernas.example.toml")).unwrap();
         assert_eq!(config.listen, "0.0.0.0:8090");
         assert_eq!(config.crawl.pages_per_host, 200);
+        assert_eq!(config.crawl.address_family, AddressFamily::Ipv4);
     }
 
     #[test]

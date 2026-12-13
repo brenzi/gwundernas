@@ -11,7 +11,7 @@ use texting_robots::Robot;
 use tokio::sync::{mpsc, watch};
 use url::{Host, Url};
 
-use crate::config::Config;
+use crate::config::{AddressFamily, Config};
 use crate::index::{Document, IndexOp};
 use crate::page::{self, host_key};
 use crate::store::{DueUrl, HostState, Source, Store, UrlState};
@@ -89,7 +89,11 @@ struct Visit {
     back_off: Option<i64>,
 }
 
-struct PublicResolver;
+#[derive(Debug, Clone, Copy)]
+pub struct AddressPolicy {
+    pub public_only: bool,
+    pub family: AddressFamily,
+}
 
 impl std::fmt::Display for IndexerStopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,19 +103,50 @@ impl std::fmt::Display for IndexerStopped {
 
 impl std::error::Error for IndexerStopped {}
 
-impl Resolve for PublicResolver {
+impl Resolve for AddressPolicy {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
+        let policy = *self;
         Box::pin(async move {
             let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
-                .filter(|address| is_public(address.ip()))
+                .filter(|address| policy.admits(address.ip()))
                 .collect();
             if addresses.is_empty() {
-                return Err(format!("{host} has no public address").into());
+                return Err(format!("{host} has no address the crawler may use").into());
             }
             Ok(Box::new(addresses.into_iter()) as Addrs)
         })
+    }
+}
+
+impl AddressPolicy {
+    pub fn of(config: &Config) -> AddressPolicy {
+        AddressPolicy {
+            public_only: !config.crawl.allow_private_addresses,
+            family: config.crawl.address_family,
+        }
+    }
+
+    pub fn admits(self, ip: IpAddr) -> bool {
+        let family = match self.family {
+            AddressFamily::Any => true,
+            AddressFamily::Ipv4 => ip.is_ipv4(),
+            AddressFamily::Ipv6 => ip.is_ipv6(),
+        };
+        family && (!self.public_only || is_public(ip))
+    }
+
+    pub fn admits_url(self, url: &Url) -> bool {
+        match url.host() {
+            Some(Host::Domain(domain)) => {
+                let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+                !self.public_only || (domain != "localhost" && !domain.ends_with(".localhost"))
+            }
+            Some(Host::Ipv4(v4)) => self.admits(IpAddr::V4(v4)),
+            Some(Host::Ipv6(v6)) => self.admits(IpAddr::V6(v6)),
+            None => false,
+        }
     }
 }
 
@@ -155,18 +190,6 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-pub fn is_public_url(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Domain(domain)) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            domain != "localhost" && !domain.ends_with(".localhost")
-        }
-        Some(Host::Ipv4(v4)) => is_public(IpAddr::V4(v4)),
-        Some(Host::Ipv6(v6)) => is_public(IpAddr::V6(v6)),
-        None => false,
-    }
-}
-
 fn base_client(config: &Config) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(config.user_agent())
@@ -182,22 +205,19 @@ fn crawl_client(config: &Config) -> anyhow::Result<reqwest::Client> {
     let builder = base_client(config)
         .timeout(Duration::from_secs(config.crawl.timeout_secs))
         .pool_max_idle_per_host(1);
-    let builder = if config.crawl.allow_private_addresses {
-        builder.redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
-    } else {
-        builder
-            .dns_resolver(PublicResolver)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= MAX_REDIRECTS {
-                    attempt.error("too many redirects")
-                } else if is_public_url(attempt.url()) {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
-    };
-    Ok(builder.build()?)
+    let policy = AddressPolicy::of(config);
+    Ok(builder
+        .dns_resolver(policy)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                attempt.error("too many redirects")
+            } else if policy.admits_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()?)
 }
 
 fn seconds(duration: Duration) -> i64 {
@@ -339,9 +359,9 @@ impl Crawler {
         let Some(row) = store.host(host)? else {
             return Ok(());
         };
-        let reachable_host =
-            Url::parse(&format!("http://{host}/")).is_ok_and(|url| is_public_url(&url));
-        if !crawl.allow_private_addresses && !reachable_host {
+        let admitted = Url::parse(&format!("http://{host}/"))
+            .is_ok_and(|url| AddressPolicy::of(&self.config).admits_url(&url));
+        if !admitted {
             store.set_host_state(host, HostState::Excluded)?;
             return Ok(());
         }
@@ -752,13 +772,22 @@ mod tests {
         ] {
             assert!(is_public(public.parse().unwrap()), "{public}");
         }
-        assert!(!is_public_url(
-            &Url::parse("http://localhost:8080/").unwrap()
-        ));
-        assert!(!is_public_url(
-            &Url::parse("http://api.localhost/").unwrap()
-        ));
-        assert!(!is_public_url(&Url::parse("http://[::1]/").unwrap()));
-        assert!(is_public_url(&Url::parse("https://example.org/").unwrap()));
+        let public = AddressPolicy {
+            public_only: true,
+            family: AddressFamily::Any,
+        };
+        let url = |text: &str| Url::parse(text).unwrap();
+        assert!(!public.admits_url(&url("http://localhost:8080/")));
+        assert!(!public.admits_url(&url("http://api.localhost/")));
+        assert!(!public.admits_url(&url("http://[::1]/")));
+        assert!(public.admits_url(&url("https://example.org/")));
+        let ipv4 = AddressPolicy {
+            public_only: true,
+            family: AddressFamily::Ipv4,
+        };
+        assert!(ipv4.admits("8.8.8.8".parse().unwrap()));
+        assert!(!ipv4.admits("2a00:1450:4001::200e".parse().unwrap()));
+        assert!(!ipv4.admits_url(&url("http://[2a00:1450:4001::200e]/")));
+        assert!(ipv4.admits_url(&url("https://example.org/")));
     }
 }

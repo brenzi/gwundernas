@@ -14,6 +14,7 @@ timeout_secs = 20
 recrawl_days = 30
 schemes = ["https", "http"]
 allow_private_addresses = false
+address_family = "ipv4"
 
 [index]
 writer_memory_mb = 512

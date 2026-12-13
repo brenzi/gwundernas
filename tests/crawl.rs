@@ -10,7 +10,7 @@ use axum::routing::get;
 use tokio::sync::{mpsc, watch};
 
 use gwundernas::api::{Api, router};
-use gwundernas::config::{Config, Scheme};
+use gwundernas::config::{AddressFamily, Config, Scheme};
 use gwundernas::crawl::{Crawler, Finish, now};
 use gwundernas::index::{SearchIndex, run_indexer};
 use gwundernas::store::{HostState, Store, UrlState};
@@ -356,6 +356,20 @@ async fn refuses_private_addresses() {
     let data = tempfile::tempdir().unwrap();
     let mut config = config(data.path(), 50);
     config.crawl.allow_private_addresses = false;
+    let crawl = crawl(config, &[host.as_str()]).await;
+    assert!(site.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        crawl.store.host(&host).unwrap().unwrap().state,
+        HostState::Excluded
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refuses_addresses_of_another_family() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    config.crawl.address_family = AddressFamily::Ipv6;
     let crawl = crawl(config, &[host.as_str()]).await;
     assert!(site.requests.lock().unwrap().is_empty());
     assert_eq!(

@@ -57,7 +57,7 @@ engines:
 
 ## Crawler
 
-The crawler identifies itself as `gwundernas/<version> (+https://github.com/brenzi/gwundernas)`, obeys robots.txt and robots directives for the agent `gwundernas` and its crawl delay, waits at least 5 seconds between requests to one host, backs off on 429 and 503, fetches at most 200 URLs per site, fetches public addresses only, and removes pages from the index that disappear or opt out. It ignores proxy variables of the environment; to crawl through a VPN, run it in the VPN's network namespace, for example with `network_mode: service:<vpn>` in Docker Compose.
+The crawler identifies itself as `gwundernas/<version> (+https://github.com/brenzi/gwundernas)`, obeys robots.txt and robots directives for the agent `gwundernas` and its crawl delay, waits at least 5 seconds between requests to one host, backs off on 429 and 503, fetches at most 200 URLs per site, fetches public addresses only, of the `address_family` configured, and removes pages from the index that disappear or opt out. It ignores proxy variables of the environment; to crawl through a VPN, run it in the VPN's network namespace, for example with `network_mode: service:<vpn>` in Docker Compose.
 
 ## Container
 
