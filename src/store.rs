@@ -3,12 +3,11 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::Context;
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::page::Language;
-
 pub const ADDED_RANK: f32 = 0.5;
-const ROOT_FAILURES_BEFORE_EXCLUSION: u32 = 3;
+pub const FAILURES_BEFORE_EXCLUSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostState {
@@ -25,12 +24,24 @@ pub enum UrlState {
     Skipped,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Seed,
+    Added,
+    Discovered,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct HostRow {
     pub state: HostState,
     pub rank: f32,
-    pub robots: Option<String>,
-    pub robots_fetched: Option<i64>,
+    pub next_fetch: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedRobots {
+    pub text: String,
+    pub fetched: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,39 +60,36 @@ pub struct Store {
     connection: Mutex<Connection>,
 }
 
-impl HostState {
-    fn as_str(self) -> &'static str {
-        match self {
-            HostState::Pending => "pending",
-            HostState::Active => "active",
-            HostState::Excluded => "excluded",
+macro_rules! sql_text_enum {
+    ($type:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        impl $type {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $($type::$variant => $text),+
+                }
+            }
         }
-    }
 
-    fn parse(text: &str) -> rusqlite::Result<HostState> {
-        match text {
-            "pending" => Ok(HostState::Pending),
-            "active" => Ok(HostState::Active),
-            "excluded" => Ok(HostState::Excluded),
-            other => Err(rusqlite::Error::InvalidColumnType(
-                0,
-                format!("host state {other}"),
-                rusqlite::types::Type::Text,
-            )),
+        impl ToSql for $type {
+            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+                Ok(ToSqlOutput::from(self.as_str()))
+            }
         }
-    }
+
+        impl FromSql for $type {
+            fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+                match value.as_str()? {
+                    $($text => Ok($type::$variant),)+
+                    other => Err(FromSqlError::Other(format!("unknown {} {other}", stringify!($type)).into())),
+                }
+            }
+        }
+    };
 }
 
-impl UrlState {
-    fn as_str(self) -> &'static str {
-        match self {
-            UrlState::Queued => "queued",
-            UrlState::Fetched => "fetched",
-            UrlState::Failed => "failed",
-            UrlState::Skipped => "skipped",
-        }
-    }
-}
+sql_text_enum!(HostState { Pending => "pending", Active => "active", Excluded => "excluded" });
+sql_text_enum!(UrlState { Queued => "queued", Fetched => "fetched", Failed => "failed", Skipped => "skipped" });
+sql_text_enum!(Source { Seed => "seed", Added => "added", Discovered => "discovered" });
 
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Store> {
@@ -96,14 +104,15 @@ impl Store {
                rank REAL NOT NULL,
                source TEXT NOT NULL,
                state TEXT NOT NULL,
-               language TEXT,
-               pages INTEGER NOT NULL DEFAULT 0,
                failures INTEGER NOT NULL DEFAULT 0,
-               robots TEXT,
-               robots_fetched INTEGER,
                next_fetch INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS hosts_rank ON hosts (rank DESC);
+             CREATE TABLE IF NOT EXISTS robots (
+               host TEXT PRIMARY KEY,
+               text TEXT NOT NULL,
+               fetched INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS urls (
                url TEXT PRIMARY KEY,
                host TEXT NOT NULL,
@@ -133,16 +142,16 @@ impl Store {
         Ok(f(&mut connection)?)
     }
 
-    pub fn seed_hosts(&self, hosts: &[(String, f32)]) -> anyhow::Result<usize> {
+    pub fn insert_hosts(&self, hosts: &[(String, f32)], source: Source) -> anyhow::Result<usize> {
         self.with(|c| {
             let transaction = c.transaction()?;
             let mut inserted = 0;
             {
-                let mut insert = transaction.prepare(
-                    "INSERT OR IGNORE INTO hosts (host, rank, source, state) VALUES (?1, ?2, 'seed', 'pending')",
+                let mut insert = transaction.prepare_cached(
+                    "INSERT OR IGNORE INTO hosts (host, rank, source, state) VALUES (?1, ?2, ?3, 'pending')",
                 )?;
                 for (host, rank) in hosts {
-                    inserted += insert.execute(params![host, rank])?;
+                    inserted += insert.execute(params![host, rank, source])?;
                 }
             }
             transaction.commit()?;
@@ -154,7 +163,11 @@ impl Store {
         self.with(|c| {
             let transaction = c.transaction()?;
             {
-                let mut upsert = transaction.prepare(
+                let mut forget_excluded = transaction.prepare_cached(
+                    "DELETE FROM urls WHERE host = ?1
+                     AND EXISTS (SELECT 1 FROM hosts WHERE host = ?1 AND state = 'excluded')",
+                )?;
+                let mut upsert = transaction.prepare_cached(
                     "INSERT INTO hosts (host, rank, source, state) VALUES (?1, ?2, 'added', 'pending')
                      ON CONFLICT (host) DO UPDATE SET
                        source = 'added',
@@ -164,6 +177,7 @@ impl Store {
                        next_fetch = 0",
                 )?;
                 for host in hosts {
+                    forget_excluded.execute(params![host])?;
                     upsert.execute(params![host, ADDED_RANK])?;
                 }
             }
@@ -186,14 +200,13 @@ impl Store {
     pub fn host(&self, host: &str) -> anyhow::Result<Option<HostRow>> {
         self.with(|c| {
             c.query_row(
-                "SELECT state, rank, robots, robots_fetched FROM hosts WHERE host = ?1",
+                "SELECT state, rank, next_fetch FROM hosts WHERE host = ?1",
                 params![host],
                 |row| {
                     Ok(HostRow {
-                        state: HostState::parse(&row.get::<_, String>(0)?)?,
+                        state: row.get(0)?,
                         rank: row.get(1)?,
-                        robots: row.get(2)?,
-                        robots_fetched: row.get(3)?,
+                        next_fetch: row.get(2)?,
                     })
                 },
             )
@@ -201,26 +214,38 @@ impl Store {
         })
     }
 
-    pub fn set_robots(&self, host: &str, robots: &str, now: i64) -> anyhow::Result<()> {
+    pub fn robots(&self, host: &str) -> anyhow::Result<Option<CachedRobots>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT text, fetched FROM robots WHERE host = ?1",
+                params![host],
+                |row| {
+                    Ok(CachedRobots {
+                        text: row.get(0)?,
+                        fetched: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    pub fn set_robots(&self, host: &str, text: &str, now: i64) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE hosts SET robots = ?2, robots_fetched = ?3 WHERE host = ?1",
-                params![host, robots, now],
+                "INSERT INTO robots (host, text, fetched) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (host) DO UPDATE SET text = ?2, fetched = ?3",
+                params![host, text, now],
             )
             .map(drop)
         })
     }
 
-    pub fn set_host_state(
-        &self,
-        host: &str,
-        state: HostState,
-        language: Option<Language>,
-    ) -> anyhow::Result<()> {
+    pub fn set_host_state(&self, host: &str, state: HostState) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE hosts SET state = ?2, language = coalesce(?3, language) WHERE host = ?1",
-                params![host, state.as_str(), language.map(Language::code)],
+                "UPDATE hosts SET state = ?2 WHERE host = ?1",
+                params![host, state],
             )
             .map(drop)
         })
@@ -234,16 +259,16 @@ impl Store {
                    state = CASE WHEN failures + 1 >= ?2 THEN 'excluded' ELSE state END
                  WHERE host = ?1
                  RETURNING state",
-                params![host, ROOT_FAILURES_BEFORE_EXCLUSION],
-                |row| HostState::parse(&row.get::<_, String>(0)?),
+                params![host, FAILURES_BEFORE_EXCLUSION],
+                |row| row.get(0),
             )
         })
     }
 
-    pub fn count_indexed_page(&self, host: &str) -> anyhow::Result<()> {
+    pub fn clear_host_failures(&self, host: &str) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE hosts SET pages = pages + 1 WHERE host = ?1",
+                "UPDATE hosts SET failures = 0 WHERE host = ?1 AND failures > 0",
                 params![host],
             )
             .map(drop)
@@ -264,7 +289,7 @@ impl Store {
         self.with(|c| {
             let mut select = c.prepare_cached(
                 "SELECT url, depth FROM urls
-                 WHERE host = ?1 AND state IN ('queued', 'fetched') AND next_fetch <= ?2
+                 WHERE host = ?1 AND state IN ('queued', 'fetched', 'failed') AND next_fetch <= ?2
                  ORDER BY depth, url LIMIT ?3",
             )?;
             let rows = select.query_map(params![host, now, limit], |row| {
@@ -287,7 +312,7 @@ impl Store {
         self.with(|c| {
             let transaction = c.transaction()?;
             let known: u32 = transaction.query_row(
-                "SELECT count(*) FROM urls WHERE host = ?1 AND state IN ('queued', 'fetched')",
+                "SELECT count(*) FROM urls WHERE host = ?1",
                 params![host],
                 |row| row.get(0),
             )?;
@@ -311,6 +336,23 @@ impl Store {
         })
     }
 
+    pub fn requeue_url(
+        &self,
+        url: &str,
+        host: &str,
+        depth: u32,
+        next_fetch: i64,
+    ) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO urls (url, host, depth, state, next_fetch) VALUES (?1, ?2, ?3, 'queued', ?4)
+                 ON CONFLICT (url) DO UPDATE SET state = 'queued', next_fetch = ?4",
+                params![url, host, depth, next_fetch],
+            )
+            .map(drop)
+        })
+    }
+
     pub fn set_url_state(
         &self,
         url: &str,
@@ -321,20 +363,21 @@ impl Store {
         self.with(|c| {
             c.execute(
                 "UPDATE urls SET state = ?2, status = ?3, next_fetch = ?4 WHERE url = ?1",
-                params![url, state.as_str(), status, next_fetch],
+                params![url, state, status, next_fetch],
             )
             .map(drop)
         })
     }
 
-    pub fn finish_session(&self, host: &str, earliest: i64) -> anyhow::Result<()> {
+    pub fn schedule_host(&self, host: &str, earliest: i64, idle: i64) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute(
                 "UPDATE hosts SET next_fetch = max(?2, coalesce(
-                   (SELECT min(next_fetch) FROM urls WHERE host = ?1 AND state IN ('queued', 'fetched')),
-                   ?2))
+                   (SELECT min(next_fetch) FROM urls
+                    WHERE host = ?1 AND state IN ('queued', 'fetched', 'failed')),
+                   ?3))
                  WHERE host = ?1",
-                params![host, earliest],
+                params![host, earliest, idle],
             )
             .map(drop)
         })
@@ -385,5 +428,126 @@ impl Store {
                 urls: group("SELECT state, count(*) FROM urls GROUP BY state")?,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn excluded_after_consecutive_failures_only() {
+        let (_dir, store) = store();
+        store
+            .insert_hosts(&[("a.org".into(), 0.3)], Source::Seed)
+            .unwrap();
+        assert_eq!(
+            store.record_host_failure("a.org").unwrap(),
+            HostState::Pending
+        );
+        assert_eq!(
+            store.record_host_failure("a.org").unwrap(),
+            HostState::Pending
+        );
+        store.clear_host_failures("a.org").unwrap();
+        assert_eq!(
+            store.record_host_failure("a.org").unwrap(),
+            HostState::Pending
+        );
+        assert_eq!(
+            store.record_host_failure("a.org").unwrap(),
+            HostState::Pending
+        );
+        assert_eq!(
+            store.record_host_failure("a.org").unwrap(),
+            HostState::Excluded
+        );
+    }
+
+    #[test]
+    fn adding_an_excluded_host_starts_it_over() {
+        let (_dir, store) = store();
+        store
+            .insert_hosts(&[("a.org".into(), 0.3)], Source::Seed)
+            .unwrap();
+        store
+            .queue_urls("a.org", &["https://a.org/".into()], 0, 10)
+            .unwrap();
+        store
+            .set_url_state("https://a.org/", UrlState::Skipped, Some(503), 99)
+            .unwrap();
+        store.set_host_state("a.org", HostState::Excluded).unwrap();
+        store.add_hosts(&["a.org".into()]).unwrap();
+        let row = store.host("a.org").unwrap().unwrap();
+        assert_eq!(
+            (row.state, row.rank, row.next_fetch),
+            (HostState::Pending, ADDED_RANK, 0)
+        );
+        assert!(!store.has_urls("a.org").unwrap());
+    }
+
+    #[test]
+    fn host_without_due_urls_waits_until_recrawl() {
+        let (_dir, store) = store();
+        store
+            .insert_hosts(&[("a.org".into(), 0.3)], Source::Seed)
+            .unwrap();
+        store
+            .queue_urls("a.org", &["https://a.org/".into()], 0, 10)
+            .unwrap();
+        store
+            .set_url_state("https://a.org/", UrlState::Skipped, Some(200), 100)
+            .unwrap();
+        store.schedule_host("a.org", 10, 5000).unwrap();
+        assert_eq!(store.host("a.org").unwrap().unwrap().next_fetch, 5000);
+        store
+            .queue_urls("a.org", &["https://a.org/b".into()], 1, 10)
+            .unwrap();
+        store.schedule_host("a.org", 10, 5000).unwrap();
+        assert_eq!(store.host("a.org").unwrap().unwrap().next_fetch, 10);
+    }
+
+    #[test]
+    fn page_budget_counts_every_url() {
+        let (_dir, store) = store();
+        store
+            .insert_hosts(&[("a.org".into(), 0.3)], Source::Seed)
+            .unwrap();
+        store
+            .queue_urls("a.org", &["https://a.org/".into()], 0, 3)
+            .unwrap();
+        store
+            .set_url_state("https://a.org/", UrlState::Skipped, Some(200), 0)
+            .unwrap();
+        let urls: Vec<String> = (0..5).map(|i| format!("https://a.org/{i}")).collect();
+        assert_eq!(store.queue_urls("a.org", &urls, 1, 3).unwrap(), 2);
+    }
+
+    #[test]
+    fn requeue_revives_a_failed_url() {
+        let (_dir, store) = store();
+        store
+            .insert_hosts(&[("a.org".into(), 0.3)], Source::Seed)
+            .unwrap();
+        store
+            .queue_urls("a.org", &["http://a.org/".into()], 0, 3)
+            .unwrap();
+        store
+            .set_url_state("http://a.org/", UrlState::Failed, None, 1_000)
+            .unwrap();
+        store.requeue_url("http://a.org/", "a.org", 0, 7).unwrap();
+        assert_eq!(
+            store.due_urls("a.org", 7, 10).unwrap(),
+            [DueUrl {
+                url: "http://a.org/".into(),
+                depth: 0
+            }]
+        );
     }
 }

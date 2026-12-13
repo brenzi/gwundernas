@@ -26,7 +26,15 @@ pub struct CrawlConfig {
     pub max_page_bytes: usize,
     pub timeout_secs: u64,
     pub recrawl_days: u32,
-    pub schemes: Vec<String>,
+    pub schemes: Vec<Scheme>,
+    pub allow_private_addresses: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scheme {
+    Https,
+    Http,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,7 +60,7 @@ impl Default for Config {
 impl Default for CrawlConfig {
     fn default() -> Self {
         CrawlConfig {
-            workers: 64,
+            workers: 256,
             host_delay_secs: 5.0,
             session_pages: 10,
             pages_per_host: 200,
@@ -60,7 +68,8 @@ impl Default for CrawlConfig {
             max_page_bytes: 2_000_000,
             timeout_secs: 20,
             recrawl_days: 30,
-            schemes: vec!["https".into(), "http".into()],
+            schemes: vec![Scheme::Https, Scheme::Http],
+            allow_private_addresses: false,
         }
     }
 }
@@ -88,9 +97,11 @@ impl Config {
         self.api_token_file
             .as_ref()
             .map(|path| {
-                std::fs::read_to_string(path)
-                    .map(|token| token.trim().to_string())
-                    .with_context(|| format!("reading {}", path.display()))
+                let token = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                let token = token.trim();
+                anyhow::ensure!(!token.is_empty(), "{} is empty", path.display());
+                Ok(token.to_string())
             })
             .transpose()
     }
@@ -109,6 +120,15 @@ impl Config {
 
     pub fn index_path(&self) -> PathBuf {
         self.data_dir.join("index")
+    }
+}
+
+impl Scheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scheme::Https => "https",
+            Scheme::Http => "http",
+        }
     }
 }
 
@@ -136,7 +156,8 @@ mod tests {
     #[test]
     fn empty_configuration_uses_defaults() {
         let config: Config = toml::from_str("").unwrap();
-        assert_eq!(config.crawl.workers, 64);
+        assert_eq!(config.crawl.workers, 256);
+        assert_eq!(config.crawl.schemes, [Scheme::Https, Scheme::Http]);
         assert!(config.user_agent().starts_with("gwundernas/"));
     }
 }

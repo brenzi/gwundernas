@@ -18,8 +18,9 @@ use tokio::sync::mpsc;
 use crate::page::Language;
 
 pub const PAGE_SIZE: usize = 10;
+pub const MAX_PAGE: usize = 50;
 const CANDIDATES_PER_PAGE: usize = 50;
-const MAX_CANDIDATES: usize = 500;
+const MAX_CANDIDATES: usize = 5_000;
 const PER_HOST: usize = 2;
 const TITLE_BOOST: f32 = 3.0;
 
@@ -32,6 +33,12 @@ pub struct Document {
     pub text: String,
     pub language: Language,
     pub rank: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IndexOp {
+    Put(Document),
+    Delete(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -155,14 +162,20 @@ impl SearchIndex {
         Ok(())
     }
 
+    pub fn apply(&self, writer: &IndexWriter, op: &IndexOp) -> anyhow::Result<()> {
+        match op {
+            IndexOp::Put(document) => self.put(writer, document),
+            IndexOp::Delete(url) => {
+                writer.delete_term(Term::from_field_text(self.fields.url, url));
+                Ok(())
+            }
+        }
+    }
+
     pub fn commit(&self, writer: &mut IndexWriter) -> anyhow::Result<()> {
         writer.commit()?;
         self.reader.reload()?;
         Ok(())
-    }
-
-    pub fn reload(&self) -> anyhow::Result<()> {
-        Ok(self.reader.reload()?)
     }
 
     pub fn documents(&self) -> u64 {
@@ -192,64 +205,80 @@ impl SearchIndex {
         language: Option<Language>,
         page: usize,
     ) -> anyhow::Result<Vec<SearchResult>> {
-        let page = page.max(1);
+        let page = page.clamp(1, MAX_PAGE);
         if text.trim().is_empty() {
             return Ok(Vec::new());
         }
         let searcher = self.reader.searcher();
-        let limit = (page * CANDIDATES_PER_PAGE).min(MAX_CANDIDATES);
-        let collector =
-            TopDocs::with_limit(limit).tweak_score(|segment: &tantivy::SegmentReader| {
-                let rank = segment
-                    .fast_fields()
-                    .f64("rank")
-                    .expect("rank is a fast field")
-                    .first_or_default_col(0.0);
-                move |doc: tantivy::DocId, score: tantivy::Score| {
-                    score * (1.0 + rank.get_val(doc) as f32)
-                }
-            });
-        let mut hits: Vec<(f32, DocAddress)> =
-            searcher.search(&self.query(text, language, true), &collector)?;
-        if hits.is_empty() {
-            hits = searcher.search(&self.query(text, language, false), &collector)?;
-        }
+        let wanted = page * PAGE_SIZE;
+        let conjunction = self.query(text, language, true);
+        let query = if searcher.search(&conjunction, &tantivy::collector::Count)? > 0 {
+            conjunction
+        } else {
+            self.query(text, language, false)
+        };
         let f = self.fields;
         let mut per_host: HashMap<String, usize> = HashMap::new();
         let mut results = Vec::new();
-        for (score, address) in hits {
-            let document: TantivyDocument = searcher.doc(address)?;
-            let field = |field: Field| {
-                document
-                    .get_first(field)
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string()
-            };
-            let seen = per_host.entry(field(f.host)).or_default();
-            *seen += 1;
-            if *seen > PER_HOST {
-                continue;
+        let mut examined = 0;
+        let mut limit = page * CANDIDATES_PER_PAGE;
+        loop {
+            let hits = searcher.search(&query, &self.ranked(limit))?;
+            let exhausted = hits.len() < limit;
+            for (score, address) in hits.into_iter().skip(examined) {
+                examined += 1;
+                let document: TantivyDocument = searcher.doc(address)?;
+                let field = |field: Field| {
+                    document
+                        .get_first(field)
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let seen = per_host.entry(field(f.host)).or_default();
+                *seen += 1;
+                if *seen <= PER_HOST {
+                    results.push(SearchResult {
+                        url: field(f.url),
+                        title: field(f.title),
+                        content: field(f.excerpt),
+                        score,
+                    });
+                }
             }
-            results.push(SearchResult {
-                url: field(f.url),
-                title: field(f.title),
-                content: field(f.excerpt),
-                score,
-            });
+            if results.len() >= wanted || exhausted || limit >= MAX_CANDIDATES {
+                break;
+            }
+            limit = (limit * 4).min(MAX_CANDIDATES);
         }
         Ok(results
             .into_iter()
-            .skip((page - 1) * PAGE_SIZE)
+            .skip(wanted - PAGE_SIZE)
             .take(PAGE_SIZE)
             .collect())
+    }
+
+    fn ranked(
+        &self,
+        limit: usize,
+    ) -> impl tantivy::collector::Collector<Fruit = Vec<(f32, DocAddress)>> {
+        TopDocs::with_limit(limit).tweak_score(|segment: &tantivy::SegmentReader| {
+            let rank = segment
+                .fast_fields()
+                .f64("rank")
+                .expect("rank is a fast field")
+                .first_or_default_col(0.0);
+            move |doc: tantivy::DocId, score: tantivy::Score| {
+                score * (1.0 + rank.get_val(doc) as f32)
+            }
+        })
     }
 }
 
 pub async fn run_indexer(
     index: std::sync::Arc<SearchIndex>,
     mut writer: IndexWriter,
-    mut documents: mpsc::Receiver<Document>,
+    mut operations: mpsc::Receiver<IndexOp>,
     commit_every: Duration,
 ) -> anyhow::Result<()> {
     let mut ticker = tokio::time::interval(commit_every);
@@ -257,9 +286,9 @@ pub async fn run_indexer(
     let mut dirty = false;
     loop {
         tokio::select! {
-            received = documents.recv() => match received {
-                Some(document) => {
-                    index.put(&writer, &document)?;
+            received = operations.recv() => match received {
+                Some(op) => {
+                    index.apply(&writer, &op)?;
                     dirty = true;
                 }
                 None => break,
@@ -449,6 +478,68 @@ mod tests {
         assert_eq!(index.documents(), 1);
         assert!(index.search("old", None, 1).unwrap().is_empty());
         assert_eq!(index.search("new", None, 1).unwrap()[0].title, "New");
+    }
+
+    #[test]
+    fn fills_pages_although_one_host_dominates() {
+        let documents: Vec<Document> = (0..60)
+            .map(|i| {
+                document(
+                    &format!("https://big.org/{i}"),
+                    "Moraine",
+                    "moraine",
+                    Language::English,
+                    0.9,
+                )
+            })
+            .chain((0..10).map(|i| {
+                document(
+                    &format!("https://h{i}.org/"),
+                    "Moraine",
+                    "moraine",
+                    Language::English,
+                    0.1,
+                )
+            }))
+            .collect();
+        let index = index_with(&documents);
+        let first = index.search("moraine", None, 1).unwrap();
+        let second = index.search("moraine", None, 2).unwrap();
+        assert_eq!(first.len(), PAGE_SIZE);
+        assert_eq!(second.len(), 2);
+    }
+
+    #[test]
+    fn delete_removes_a_page() {
+        let index = SearchIndex::in_memory().unwrap();
+        let mut writer = index.writer(16).unwrap();
+        let page = document(
+            "https://a.org/p",
+            "Gone",
+            "gone words",
+            Language::English,
+            0.1,
+        );
+        index.apply(&writer, &IndexOp::Put(page)).unwrap();
+        index.commit(&mut writer).unwrap();
+        index
+            .apply(&writer, &IndexOp::Delete("https://a.org/p".into()))
+            .unwrap();
+        index.commit(&mut writer).unwrap();
+        assert_eq!(index.documents(), 0);
+    }
+
+    #[test]
+    fn clamps_the_page_number() {
+        let index = index_with(&[document(
+            "https://a.org/",
+            "Lake",
+            "lake",
+            Language::English,
+            0.1,
+        )]);
+        assert_eq!(index.search("lake", None, 0).unwrap().len(), 1);
+        assert!(index.search("lake", None, usize::MAX).unwrap().is_empty());
     }
 
     #[test]

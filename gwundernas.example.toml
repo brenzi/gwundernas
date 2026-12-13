@@ -4,7 +4,7 @@ contact_url = "https://github.com/brenzi/gwundernas"
 api_token_file = "/run/secrets/gwundernas-token"
 
 [crawl]
-workers = 64
+workers = 256
 host_delay_secs = 5
 session_pages = 10
 pages_per_host = 200
@@ -13,6 +13,7 @@ max_page_bytes = 2000000
 timeout_secs = 20
 recrawl_days = 30
 schemes = ["https", "http"]
+allow_private_addresses = false
 
 [index]
 writer_memory_mb = 512

@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+use axum::extract::{Query, Request, State};
+use axum::http::{StatusCode, header::AUTHORIZATION};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -50,23 +52,38 @@ pub fn router(api: Api) -> Router {
         .route("/search", get(search))
         .route("/status", get(status))
         .route("/sites", post(sites))
+        .route_layer(middleware::from_fn_with_state(api.clone(), authorize))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(api)
 }
 
-fn authorize(api: &Api, headers: &HeaderMap) -> Result<(), Failure> {
+async fn authorize(
+    State(api): State<Api>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
     let Some(token) = &api.token else {
-        return Ok(());
+        return Ok(next.run(request).await);
     };
-    let presented = headers
+    let presented = request
+        .headers()
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if presented == Some(token.as_str()) {
-        Ok(())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if equal_in_constant_time(presented.as_bytes(), token.as_bytes()) {
+        Ok(next.run(request).await)
     } else {
-        Err((StatusCode::UNAUTHORIZED, "unauthorized".into()))
+        Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+fn equal_in_constant_time(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .fold(0, |difference, (x, y)| difference | (x ^ y))
+            == 0
 }
 
 fn internal(error: impl std::fmt::Display) -> Failure {
@@ -75,15 +92,12 @@ fn internal(error: impl std::fmt::Display) -> Failure {
 
 async fn search(
     State(api): State<Api>,
-    headers: HeaderMap,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<SearchResponse>, Failure> {
-    authorize(&api, &headers)?;
     let language = params.lang.as_deref().and_then(Language::from_code);
     let page = params.page.unwrap_or(1);
     let query = params.q.clone();
-    let index = Arc::clone(&api.index);
-    let results = tokio::task::spawn_blocking(move || index.search(&query, language, page))
+    let results = tokio::task::spawn_blocking(move || api.index.search(&query, language, page))
         .await
         .map_err(internal)?
         .map_err(internal)?;
@@ -93,25 +107,34 @@ async fn search(
     }))
 }
 
-async fn status(
-    State(api): State<Api>,
-    headers: HeaderMap,
-) -> Result<Json<StatusResponse>, Failure> {
-    authorize(&api, &headers)?;
-    Ok(Json(StatusResponse {
-        documents: api.index.documents(),
-        counts: api.store.counts().map_err(internal)?,
-    }))
+async fn status(State(api): State<Api>) -> Result<Json<StatusResponse>, Failure> {
+    let (documents, counts) = tokio::task::spawn_blocking(move || {
+        api.store
+            .counts()
+            .map(|counts| (api.index.documents(), counts))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    Ok(Json(StatusResponse { documents, counts }))
 }
 
 async fn sites(
     State(api): State<Api>,
-    headers: HeaderMap,
     Json(request): Json<SitesRequest>,
 ) -> Result<StatusCode, Failure> {
-    authorize(&api, &headers)?;
     let hosts = crate::normalize_hosts(&request.hosts)
         .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
     api.store.add_hosts(&hosts).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn compares_tokens() {
+        assert!(super::equal_in_constant_time(b"secret", b"secret"));
+        assert!(!super::equal_in_constant_time(b"secret", b"secreT"));
+        assert!(!super::equal_in_constant_time(b"", b"secret"));
+    }
 }

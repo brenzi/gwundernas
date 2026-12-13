@@ -9,10 +9,10 @@ use tokio::sync::{mpsc, watch};
 
 use gwundernas::api::{Api, router};
 use gwundernas::config::Config;
-use gwundernas::crawl::{self, Crawler};
+use gwundernas::crawl::{self, Crawler, Finish};
 use gwundernas::index::{SearchIndex, run_indexer};
 use gwundernas::page::Language;
-use gwundernas::store::Store;
+use gwundernas::store::{Source, Store};
 use gwundernas::{normalize_hosts, seed};
 
 const DOCUMENT_QUEUE: usize = 1024;
@@ -96,12 +96,12 @@ async fn main() -> anyhow::Result<()> {
 
 async fn seed_hosts(config: &Config, source: &str, top: usize) -> anyhow::Result<()> {
     let hosts = if source.starts_with("http://") || source.starts_with("https://") {
-        seed::download(&crawl::client(config)?, source, top).await?
+        seed::download(&crawl::download_client(config)?, source, top).await?
     } else {
         let file = std::fs::File::open(source).with_context(|| format!("opening {source}"))?;
         seed::read(file, source.ends_with(".gz"), top)?
     };
-    let inserted = Store::open(&config.state_path())?.seed_hosts(&hosts)?;
+    let inserted = Store::open(&config.state_path())?.insert_hosts(&hosts, Source::Seed)?;
     println!("read {} hosts, {inserted} new", hosts.len());
     Ok(())
 }
@@ -111,7 +111,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let store = Arc::new(Store::open(&config.state_path())?);
     let index = Arc::new(SearchIndex::open(&config.index_path())?);
     let writer = index.writer(config.index.writer_memory_mb)?;
-    let (documents, received) = mpsc::channel(DOCUMENT_QUEUE);
+    let (operations, received) = mpsc::channel(DOCUMENT_QUEUE);
     let indexer = tokio::spawn(run_indexer(
         Arc::clone(&index),
         writer,
@@ -121,10 +121,18 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let crawler = Arc::new(Crawler::new(
         Arc::clone(&config),
         Arc::clone(&store),
-        documents,
+        operations,
     )?);
     let (stop, stopped) = watch::channel(false);
-    let crawling = tokio::spawn(Arc::clone(&crawler).run(stopped.clone(), false));
+    let (crawl_ended, crawl_end) = tokio::sync::oneshot::channel::<()>();
+    let crawling = tokio::spawn({
+        let crawler = Arc::clone(&crawler);
+        async move {
+            let result = crawler.run(stopped, Finish::OnStop).await;
+            let _ = crawl_ended.send(());
+            result
+        }
+    });
     let progress = tokio::spawn(report_progress(Arc::clone(&crawler)));
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
@@ -135,18 +143,20 @@ async fn run(config: Config) -> anyhow::Result<()> {
         store,
         token: config.api_token()?,
     };
-    let mut serve_stop = stopped.clone();
     axum::serve(listener, router(api))
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            tokio::select! {
+                _ = shutdown_signal() => {}
+                _ = crawl_end => tracing::error!("the crawler stopped"),
+            }
             let _ = stop.send(true);
-            let _ = serve_stop.changed().await;
         })
         .await?;
     progress.abort();
-    crawling.await??;
+    let crawled = crawling.await?;
     drop(crawler);
     indexer.await??;
+    crawled?;
     tracing::info!("stopped");
     Ok(())
 }

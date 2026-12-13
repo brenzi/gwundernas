@@ -17,8 +17,15 @@ pub struct Parsed {
     pub text: String,
     pub links: Vec<Url>,
     pub canonical: Option<Url>,
+    pub alternates: Vec<(Language, Url)>,
     pub noindex: bool,
     pub nofollow: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Directives {
+    noindex: bool,
+    nofollow: bool,
 }
 
 impl Language {
@@ -30,7 +37,8 @@ impl Language {
     }
 
     pub fn from_code(code: &str) -> Option<Language> {
-        match code {
+        let primary = code.split(['-', '_']).next()?.to_ascii_lowercase();
+        match primary.as_str() {
             "en" => Some(Language::English),
             "de" => Some(Language::German),
             _ => None,
@@ -62,15 +70,15 @@ impl Parsed {
     }
 }
 
-pub fn parse(html: &str, base: &Url) -> Parsed {
+pub fn parse(html: &str, base: &Url, robots_header: Option<&str>) -> Parsed {
     let document = Html::parse_document(html);
-    let robots = meta_content(&document, "robots").to_ascii_lowercase();
-    let nofollow = robots.contains("nofollow") || robots.contains("none");
+    let directives = Directives::read(&meta_content(&document, "robots"))
+        .and(robots_header.map(Directives::read).unwrap_or_default());
     Parsed {
         title: collapse(&first_text(&document, "title")),
         description: collapse(&meta_content(&document, "description")),
         text: body_text(&document),
-        links: if nofollow {
+        links: if directives.nofollow {
             Vec::new()
         } else {
             links(&document, base)
@@ -79,8 +87,84 @@ pub fn parse(html: &str, base: &Url) -> Parsed {
             .next()
             .and_then(|link| link.value().attr("href"))
             .and_then(|href| normalize(base, href)),
-        noindex: robots.contains("noindex") || robots.contains("none"),
-        nofollow,
+        alternates: select(&document, r#"link[rel~="alternate"][hreflang][href]"#)
+            .filter_map(|link| {
+                let language = Language::from_code(link.value().attr("hreflang")?)?;
+                Some((language, normalize(base, link.value().attr("href")?)?))
+            })
+            .collect(),
+        noindex: directives.noindex,
+        nofollow: directives.nofollow,
+    }
+}
+
+pub fn decode(body: &[u8], content_type: Option<&str>) -> String {
+    let declared = content_type
+        .and_then(charset)
+        .or_else(|| {
+            let head = String::from_utf8_lossy(&body[..body.len().min(2048)]).to_ascii_lowercase();
+            head.split("<meta")
+                .skip(1)
+                .find_map(|meta| charset(meta.split('>').next()?))
+        })
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    declared.decode(body).0.into_owned()
+}
+
+fn charset(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let value = lower.split("charset=").nth(1)?;
+    let value = value.trim_start_matches(['"', '\'', ' ']);
+    let end = value
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or(value.len());
+    (end > 0).then(|| value[..end].to_string())
+}
+
+impl Directives {
+    fn read(text: &str) -> Directives {
+        const VALUED: [&str; 4] = [
+            "max-snippet",
+            "max-image-preview",
+            "max-video-preview",
+            "unavailable_after",
+        ];
+        let mut directives = Directives::default();
+        let mut ours = true;
+        for token in text.split(',') {
+            let token = token.trim().to_ascii_lowercase();
+            let directive = match token.split_once(':') {
+                Some((name, _)) if VALUED.contains(&name.trim()) => token.as_str(),
+                Some((agent, directive)) => {
+                    ours = agent.trim() == "gwundernas";
+                    directive.trim()
+                }
+                None => token.as_str(),
+            };
+            if !ours {
+                continue;
+            }
+            match directive {
+                "noindex" => directives.noindex = true,
+                "nofollow" => directives.nofollow = true,
+                "none" => {
+                    directives = Directives {
+                        noindex: true,
+                        nofollow: true,
+                    }
+                }
+                _ => {}
+            }
+        }
+        directives
+    }
+
+    fn and(self, other: Directives) -> Directives {
+        Directives {
+            noindex: self.noindex || other.noindex,
+            nofollow: self.nofollow || other.nofollow,
+        }
     }
 }
 
@@ -186,6 +270,7 @@ mod tests {
                <a href="other">relative</a> <a href="https://elsewhere.net/x#frag">abs</a>
                <a href="mailto:a@b.c">mail</a> <a href="/skip" rel="nofollow">skip</a></body></html>"#,
             &base(),
+            None,
         );
         assert_eq!(parsed.title, "The Title");
         assert_eq!(parsed.description, "A short description.");
@@ -211,6 +296,7 @@ mod tests {
             r#"<html><head><meta name="robots" content="noindex, nofollow"></head>
                <body><a href="/a">a</a></body></html>"#,
             &base(),
+            None,
         );
         assert!(parsed.noindex);
         assert!(parsed.nofollow);
@@ -218,10 +304,55 @@ mod tests {
     }
 
     #[test]
+    fn reads_directives_exactly_and_from_the_header() {
+        let page = r#"<html><head><meta name="robots" content="index, follow, max-image-preview:none"></head>
+               <body><a href="/a">a</a></body></html>"#;
+        let parsed = parse(page, &base(), None);
+        assert!(!parsed.noindex && !parsed.nofollow);
+        let parsed = parse(page, &base(), Some("otherbot: noindex, nofollow"));
+        assert!(!parsed.noindex && !parsed.nofollow);
+        let parsed = parse(page, &base(), Some("gwundernas: noindex"));
+        assert!(parsed.noindex && !parsed.nofollow);
+        let parsed = parse(page, &base(), Some("none"));
+        assert!(parsed.noindex && parsed.nofollow && parsed.links.is_empty());
+    }
+
+    #[test]
+    fn reads_language_alternates() {
+        let parsed = parse(
+            r#"<html><head><link rel="alternate" hreflang="de-CH" href="/de/">
+               <link rel="alternate" hreflang="fr" href="/fr/"></head><body></body></html>"#,
+            &base(),
+            None,
+        );
+        assert_eq!(
+            parsed.alternates,
+            [(
+                Language::German,
+                Url::parse("https://example.org/de/").unwrap()
+            )]
+        );
+    }
+
+    #[test]
+    fn decodes_the_declared_charset() {
+        let latin1 = b"<html><body>Gr\xfc\xdfe</body></html>";
+        assert_eq!(
+            decode(latin1, Some("text/html; charset=ISO-8859-1")),
+            "<html><body>Grüße</body></html>"
+        );
+        let meta =
+            b"<html><head><meta charset=\"windows-1252\"></head><body>M\xfcnchen</body></html>";
+        assert!(decode(meta, Some("text/html")).contains("München"));
+        assert_eq!(decode("Zürich".as_bytes(), None), "Zürich");
+    }
+
+    #[test]
     fn excerpt_falls_back_to_text() {
         let parsed = parse(
             "<html><body><p>Only body text here.</p></body></html>",
             &base(),
+            None,
         );
         assert_eq!(parsed.excerpt(), "Only body text here.");
     }
