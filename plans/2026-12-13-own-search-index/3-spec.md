@@ -271,7 +271,7 @@ The process runs in a container whose memory and CPU limits are set by the deplo
 | R7 | `crawl::crawls_english_pages_within_robots_txt`: robots.txt, user agent, external hosts not crawled; `crawl::waits_between_requests_to_a_host`: requests to a host at least the delay apart; `page::reads_directives_exactly_and_from_the_header`; `crawl::backs_off_when_the_root_is_unavailable`; `crawl::postpones_a_host_whose_robots_txt_fails`; `crawl::refuses_private_addresses`; `crawl::refuses_addresses_of_another_family` |
 | R9 | `seed`: the first `top` hosts are read, reversed host names restored, header skipped, rank decreasing |
 | section 2 | `store`: exclusion after consecutive failures only, `add` of an excluded host, scheduling without due URLs, requeue of a failed URL; `crawl::moves_a_redirected_root_to_its_target_host`; `crawl::removes_a_redirected_page_that_disappears`; `crawl::keeps_a_page_through_a_temporary_server_error`; `crawl::stops_when_the_indexer_stops`; `index::delete_removes_a_page` |
-| metrics | `crawl::exposes_crawl_and_search_metrics`; `metrics::renders_the_text_format`; `metrics::measures_the_data_directory`; `metrics::refresh_keeps_the_last_measurement` |
+| metrics | `crawl::exposes_crawl_and_search_metrics`; `metrics::renders_the_text_format`; `metrics::measures_the_data_directory`; `metrics::refresh_keeps_the_last_measurement`; `metrics::reads_the_memory_of_a_cgroup`; `metrics::finds_the_own_cgroup` |
 | search | `index`: rank order, at most 2 results per host, full pages despite a dominant host, re-crawl replaces, OR fallback, page clamp |
 | parse | `page`: title, description, canonical, links, character sets, alternates, script and style text left out |
 

@@ -175,6 +175,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
                 index: Arc::clone(&index),
                 counts,
                 sizes,
+                cgroup: metrics::own_cgroup(),
             });
             let server = tokio::spawn(async move { axum::serve(listener, router).await });
             vec![

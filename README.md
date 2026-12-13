@@ -72,7 +72,7 @@ A second SearXNG engine reaches deep search:
 
 ## Metrics
 
-With `metrics_listen` set, `GET /metrics` on that address serves Prometheus metrics without a token: sessions, robots.txt and page requests, indexed pages, failures, responses by HTTP status, request time, response bytes, searches and search time, documents in the index, hosts and URLs by state, and the bytes of the index and of the crawl state on disk, measured every 5 minutes; for deep search, searches and their time, page requests, pages skipped or failed, and reranker failures. Keep that address private.
+With `metrics_listen` set, `GET /metrics` on that address serves Prometheus metrics without a token: sessions, robots.txt and page requests, indexed pages, failures, responses by HTTP status, request time, response bytes, searches and search time, documents in the index, hosts and URLs by state, and the bytes of the index and of the crawl state on disk, measured every 5 minutes; the memory of the process's cgroup v2, such as its container, with its limit; for deep search, searches and their time, page requests, pages skipped or failed, and reranker failures. Keep that address private.
 
 ## SearXNG
 

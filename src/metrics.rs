@@ -28,6 +28,45 @@ pub struct Metrics {
     pub index: Arc<SearchIndex>,
     pub counts: Arc<RwLock<Option<Counts>>>,
     pub sizes: Arc<RwLock<Option<DataSizes>>>,
+    pub cgroup: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+    pub total: u64,
+    pub anon: u64,
+    pub file: u64,
+    pub limit: Option<u64>,
+}
+
+impl Memory {
+    pub fn read(cgroup: &Path) -> Option<Memory> {
+        let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).ok();
+        let stat = read("memory.stat")?;
+        let field = |key: &str| {
+            stat.lines().find_map(|line| {
+                let (name, value) = line.split_once(' ')?;
+                (name == key).then(|| value.trim().parse().ok())?
+            })
+        };
+        Some(Memory {
+            total: read("memory.current")?.trim().parse().ok()?,
+            anon: field("anon")?,
+            file: field("file")?,
+            limit: read("memory.max").and_then(|text| text.trim().parse().ok()),
+        })
+    }
+}
+
+pub fn own_cgroup() -> Option<PathBuf> {
+    cgroup_of(&std::fs::read_to_string("/proc/self/cgroup").ok()?)
+}
+
+fn cgroup_of(proc_cgroup: &str) -> Option<PathBuf> {
+    let path = proc_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?;
+    Some(Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/')))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +318,35 @@ impl Metrics {
                 );
             }
         }
+        if let Some(memory) = self.cgroup.as_deref().and_then(Memory::read) {
+            family(
+                &mut out,
+                "gwundernas_memory_bytes",
+                "gauge",
+                "Memory of the process's cgroup: total, anonymous, and file pages including the mapped index.",
+            );
+            for (kind, bytes) in [
+                ("total", memory.total),
+                ("anon", memory.anon),
+                ("file", memory.file),
+            ] {
+                value(
+                    &mut out,
+                    "gwundernas_memory_bytes",
+                    &format!("{{kind=\"{kind}\"}}"),
+                    bytes,
+                );
+            }
+            if let Some(limit) = memory.limit {
+                family(
+                    &mut out,
+                    "gwundernas_memory_limit_bytes",
+                    "gauge",
+                    "Memory limit of the process's cgroup.",
+                );
+                value(&mut out, "gwundernas_memory_limit_bytes", "", limit);
+            }
+        }
         out
     }
 }
@@ -293,6 +361,7 @@ mod tests {
             hosts: HashMap::from([("active".to_string(), 3), ("pending".to_string(), 7)]),
             urls: HashMap::from([("queued".to_string(), 11)]),
         };
+        let cgroup = cgroup("25769803776");
         let metrics = Metrics {
             crawl: Arc::new(Stats::default()),
             search: Arc::new(SearchStats::default()),
@@ -303,6 +372,7 @@ mod tests {
                 index: 4096,
                 state: 512,
             }))),
+            cgroup: Some(cgroup.path().to_path_buf()),
         };
         metrics.search.searches.store(2, Ordering::Relaxed);
         metrics.search.search_ms.store(1500, Ordering::Relaxed);
@@ -332,12 +402,59 @@ mod tests {
             "# TYPE gwundernas_data_bytes gauge",
             "gwundernas_data_bytes{part=\"index\"} 4096",
             "gwundernas_data_bytes{part=\"state\"} 512",
+            "# TYPE gwundernas_memory_bytes gauge",
+            "gwundernas_memory_bytes{kind=\"total\"} 1000",
+            "gwundernas_memory_bytes{kind=\"anon\"} 600",
+            "gwundernas_memory_bytes{kind=\"file\"} 300",
+            "gwundernas_memory_limit_bytes 25769803776",
         ] {
             assert!(
                 text.lines().any(|candidate| candidate == line),
                 "{line} missing in\n{text}"
             );
         }
+    }
+
+    fn cgroup(max: &str) -> tempfile::TempDir {
+        let cgroup = tempfile::tempdir().unwrap();
+        std::fs::write(cgroup.path().join("memory.current"), "1000\n").unwrap();
+        std::fs::write(cgroup.path().join("memory.max"), format!("{max}\n")).unwrap();
+        std::fs::write(
+            cgroup.path().join("memory.stat"),
+            "anon 600\nfile 300\nkernel 50\nanon_thp 0\nfile_mapped 200\n",
+        )
+        .unwrap();
+        cgroup
+    }
+
+    #[test]
+    fn reads_the_memory_of_a_cgroup() {
+        let limited = cgroup("2048");
+        assert_eq!(
+            Memory::read(limited.path()),
+            Some(Memory {
+                total: 1000,
+                anon: 600,
+                file: 300,
+                limit: Some(2048)
+            })
+        );
+        let unlimited = cgroup("max");
+        assert_eq!(Memory::read(unlimited.path()).unwrap().limit, None);
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(Memory::read(empty.path()), None);
+    }
+
+    #[test]
+    fn finds_the_own_cgroup() {
+        assert_eq!(cgroup_of("0::/\n"), Some(PathBuf::from("/sys/fs/cgroup")));
+        assert_eq!(
+            cgroup_of("0::/system.slice/gwundernas.service\n"),
+            Some(PathBuf::from(
+                "/sys/fs/cgroup/system.slice/gwundernas.service"
+            ))
+        );
+        assert_eq!(cgroup_of("4:memory:/docker/abc\n"), None);
     }
 
     #[test]

@@ -691,6 +691,7 @@ async fn exposes_crawl_and_search_metrics() {
         index: crawl.index,
         counts,
         sizes,
+        cgroup: None,
     }))
     .await;
     reqwest::get(format!("http://{api}/search?q=glacier"))
