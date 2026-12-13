@@ -44,7 +44,7 @@ With `api_token_file` set, every route except `/healthz` requires `Authorization
 
 With `[rerank] url` set to a reranking endpoint such as llama.cpp's `/v1/rerank` with a model like bge-reranker-v2-m3, `mode=deep` fetches the best keyword results again, picks the passage of each page richest in the query's words, and orders them by the reranker's relevance score. Pages that are gone or opt out drop out; if the reranker fails or misses `deadline_ms`, the results come back in keyword order.
 
-Fetching again follows the crawler's rules: robots.txt at most a day old, the page size limit, one request to a site at a time, the delay after the site's last request and its back-off. A page not fetched in time keeps its stored excerpt.
+Fetching again follows the crawler's rules: robots.txt at most a day old, the page size limit, one page request to a site at a time, the delay after the site's last page request and its back-off. A page not fetched in time keeps its stored excerpt.
 
 A bidirectional reranker on llama.cpp ranks a document only within one batch: run it with `--ubatch-size` and `--batch-size` of at least 2048, for the query, a title of up to 200 characters and a passage of `passage_chars`.
 
@@ -96,7 +96,7 @@ engines:
 
 ## Crawler
 
-The crawler identifies itself as `gwundernas/<version> (+https://github.com/brenzi/gwundernas)`, obeys robots.txt and robots directives for the agent `gwundernas` and its crawl delay, sends one request to a host at a time and waits at least 5 seconds after it, also for deep search, backs off on 429 and 503, fetches at most 200 URLs per site, fetches public addresses only, of the `address_family` configured, and removes pages from the index that disappear or opt out. It ignores proxy variables of the environment.
+The crawler identifies itself as `gwundernas/<version> (+https://github.com/brenzi/gwundernas)`, obeys robots.txt and robots directives for the agent `gwundernas` and its crawl delay, sends one page request to a host at a time and waits at least 5 seconds after it, also for deep search, backs off on 429 and 503, fetches at most 200 URLs per site, fetches public addresses only, of the `address_family` configured, and removes pages from the index that disappear or opt out. It ignores proxy variables of the environment.
 
 ## Container
 

@@ -53,7 +53,9 @@ async fn museum(
         .lock()
         .unwrap()
         .push((path.clone(), agent, Instant::now()));
+    let variant = *site.variant.lock().unwrap();
     match path.as_str() {
+        "robots.txt" if variant == "robots busy" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         "robots.txt" => (
             [(header::CONTENT_TYPE, "text/plain")],
             "User-agent: *\nDisallow: /private\n",
@@ -67,39 +69,42 @@ async fn museum(
             ),
         ),
         "fr" => html("Musée", &format!("<p>{FRENCH}</p>")),
-        "a" => {
-            let variant = *site.variant.lock().unwrap();
-            match variant {
-                "gone" => StatusCode::NOT_FOUND.into_response(),
-                "slow" => {
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    room(&path)
-                }
-                "hidden" => ([("x-robots-tag", "noindex")], room(&path)).into_response(),
-                "binary" => (
-                    [(header::CONTENT_TYPE, "application/octet-stream")],
-                    "Exhibit aword binary",
-                )
-                    .into_response(),
-                "moved" => {
-                    let host = headers
-                        .get(header::HOST)
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or_default()
-                        .replace("127.0.0.1", "localhost");
-                    Redirect::temporary(&format!("http://{host}/b")).into_response()
-                }
-                "long" => html(
-                    "Room a",
-                    &format!(
-                        "<p>Exhibit aword. {}</p><p>{}</p>",
-                        "Filler text without the word. ".repeat(200),
-                        "aword tailword ".repeat(20)
-                    ),
-                ),
-                _ => room(&path),
+        "a" => match variant {
+            "gone" => StatusCode::NOT_FOUND.into_response(),
+            "busy" => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "120")],
+                "busy",
+            )
+                .into_response(),
+            "slow" => {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                room(&path)
             }
-        }
+            "hidden" => ([("x-robots-tag", "noindex")], room(&path)).into_response(),
+            "binary" => (
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                "Exhibit aword binary",
+            )
+                .into_response(),
+            "moved" => {
+                let host = headers
+                    .get(header::HOST)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .replace("127.0.0.1", "localhost");
+                Redirect::temporary(&format!("http://{host}/b")).into_response()
+            }
+            "long" => html(
+                "Room a",
+                &format!(
+                    "<p>Exhibit aword. {}</p><p>{}</p>",
+                    "Filler text without the word. ".repeat(200),
+                    "aword tailword ".repeat(20)
+                ),
+            ),
+            _ => room(&path),
+        },
         "b" | "c" | "d" | "private/x" => room(&path),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
@@ -909,6 +914,83 @@ async fn deep_search_obeys_robots_txt_and_the_request_interval() {
     );
     assert_eq!(deep.stats.fetches.load(Ordering::Relaxed), 1);
     assert_eq!(deep.stats.skips.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deep_search_skips_a_host_in_back_off() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let config = config(data.path(), 50);
+    let crawl = crawl(config.clone(), &[host.as_str()]).await;
+    let (url, _) = reranker(Duration::ZERO, StatusCode::OK).await;
+
+    change(&site, "busy");
+    let deep = deep_search(&config, &crawl, &url);
+    let before = requested_now(&site).len();
+    assert_eq!(deep.search("aword", None).await.unwrap().len(), 1);
+    assert_eq!(deep.search("aword", None).await.unwrap().len(), 1);
+    assert_eq!(requested_now(&site).len(), before + 1);
+    assert_eq!(deep.stats.fetch_failures.load(Ordering::Relaxed), 1);
+    assert_eq!(deep.stats.skips.load(Ordering::Relaxed), 1);
+
+    change(&site, "robots busy");
+    crawl
+        .store
+        .set_robots(&host, "User-agent: *\nAllow: /\n", 0)
+        .unwrap();
+    let deep = deep_search(&config, &crawl, &url);
+    let before = requested_now(&site).len();
+    assert_eq!(deep.search("aword", None).await.unwrap().len(), 1);
+    assert_eq!(deep.search("aword", None).await.unwrap().len(), 1);
+    assert_eq!(requested_now(&site)[before..], ["robots.txt"]);
+    assert_eq!(deep.stats.fetches.load(Ordering::Relaxed), 0);
+    assert_eq!(deep.stats.skips.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crawler_waits_for_a_back_off_met_by_deep_search() {
+    let (host, site) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    let first = crawl(config.clone(), &[host.as_str()]).await;
+    recrawl_now(&first.store, &host, &["", "a", "b", "c", "d"]).await;
+    let (url, _) = reranker(Duration::ZERO, StatusCode::OK).await;
+    config.rerank.url = Some(url.parse().unwrap());
+    let config = Arc::new(config);
+    let (operations, received) = mpsc::channel(16);
+    let indexer = tokio::spawn(run_indexer(
+        Arc::clone(&first.index),
+        first.index.writer(16).unwrap(),
+        received,
+        Duration::from_secs(1),
+    ));
+    let crawler =
+        Arc::new(Crawler::new(Arc::clone(&config), Arc::clone(&first.store), operations).unwrap());
+    let deep = DeepSearch::new(
+        &config,
+        Arc::clone(&first.index),
+        Arc::clone(&crawler.fetcher),
+    )
+    .unwrap()
+    .unwrap();
+
+    change(&site, "busy");
+    deep.search("aword", None).await.unwrap();
+    let before = requested_now(&site).len();
+    let (_stop, stopped) = watch::channel(false);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        Arc::clone(&crawler).run(stopped, Finish::WhenIdle),
+    )
+    .await
+    .expect("crawl finishes")
+    .unwrap();
+    assert_eq!(requested_now(&site).len(), before);
+    let row = first.store.host(&host).unwrap().unwrap();
+    assert!(row.next_fetch >= now() + 100, "{row:?}");
+    drop(deep);
+    drop(crawler);
+    indexer.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

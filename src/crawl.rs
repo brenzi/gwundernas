@@ -578,10 +578,7 @@ impl Crawler {
         };
         let fetched = self.fetcher.fetch(host, &due.url, delay).await;
         let (url, status, html, robots_header) = match fetched {
-            Fetched::Unreachable => {
-                self.fetcher.stats.failed.fetch_add(1, Ordering::Relaxed);
-                return self.unreachable(host, state, due).await;
-            }
+            Fetched::Unreachable => return self.unreachable(host, state, due).await,
             Fetched::BackOff { until } => {
                 store.requeue_url(&due.url, host, due.depth, until)?;
                 return Ok(Visit {
@@ -590,7 +587,6 @@ impl Crawler {
                 });
             }
             Fetched::Refused { status, .. } if status >= 500 => {
-                self.fetcher.stats.failed.fetch_add(1, Ordering::Relaxed);
                 return self.unreachable(host, state, due).await;
             }
             Fetched::Refused { url, status } => {
@@ -869,6 +865,12 @@ impl Fetcher {
         let fetched = self.request(url).await;
         self.stats.fetched.fetch_add(1, Ordering::Relaxed);
         self.stats.add_request_time(started);
+        if matches!(
+            fetched,
+            Fetched::Unreachable | Fetched::Refused { status: 500.., .. }
+        ) {
+            self.stats.failed.fetch_add(1, Ordering::Relaxed);
+        }
         let free = Instant::now() + delay;
         let free = match &fetched {
             Fetched::BackOff { until } => instant(*until).max(free),

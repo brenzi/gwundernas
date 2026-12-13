@@ -59,6 +59,7 @@ pub struct Counts {
 pub struct Store {
     connection: Mutex<Connection>,
     reader: Mutex<Connection>,
+    counter: Mutex<Connection>,
 }
 
 macro_rules! sql_text_enum {
@@ -91,6 +92,15 @@ macro_rules! sql_text_enum {
 sql_text_enum!(HostState { Pending => "pending", Active => "active", Excluded => "excluded" });
 sql_text_enum!(UrlState { Queued => "queued", Fetched => "fetched", Failed => "failed", Skipped => "skipped" });
 sql_text_enum!(Source { Seed => "seed", Added => "added", Discovered => "discovered" });
+
+fn read_only(path: &Path) -> anyhow::Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(std::time::Duration::from_secs(10))?;
+    Ok(connection)
+}
 
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Store> {
@@ -130,14 +140,10 @@ impl Store {
                PRIMARY KEY (source, target)
              );",
         )?;
-        let reader = Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        reader.busy_timeout(std::time::Duration::from_secs(10))?;
         Ok(Store {
             connection: Mutex::new(connection),
-            reader: Mutex::new(reader),
+            reader: Mutex::new(read_only(path)?),
+            counter: Mutex::new(read_only(path)?),
         })
     }
 
@@ -149,12 +155,14 @@ impl Store {
         Ok(f(&mut connection)?)
     }
 
-    fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> anyhow::Result<T> {
-        let reader = self
-            .reader
+    fn read<T>(
+        connection: &Mutex<Connection>,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> anyhow::Result<T> {
+        let connection = connection
             .lock()
             .map_err(|_| anyhow::anyhow!("state database reader lock poisoned"))?;
-        Ok(f(&reader)?)
+        Ok(f(&connection)?)
     }
 
     pub fn insert_hosts(&self, hosts: &[(String, f32)], source: Source) -> anyhow::Result<usize> {
@@ -240,7 +248,7 @@ impl Store {
     }
 
     pub fn robots(&self, host: &str) -> anyhow::Result<Option<CachedRobots>> {
-        self.read(|c| {
+        Store::read(&self.reader, |c| {
             c.query_row(
                 "SELECT text, fetched FROM robots WHERE host = ?1",
                 params![host],
@@ -442,7 +450,7 @@ impl Store {
     }
 
     pub fn counts(&self) -> anyhow::Result<Counts> {
-        self.read(|c| {
+        Store::read(&self.counter, |c| {
             let group = |sql: &str| -> rusqlite::Result<HashMap<String, i64>> {
                 let mut select = c.prepare(sql)?;
                 let rows = select.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;

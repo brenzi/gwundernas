@@ -108,7 +108,7 @@ on any error of a session: next session of the host after 1 h
 when the indexer stops: the host is postponed, all workers stop, and the process exits with an error
 ```
 
-Turns of hosts are kept in memory and shared by the crawler and deep search (section 7a). A claimed turn holds the host until its request ends, at most `timeout_secs`; 429 or 503 of a page set the turn to the end of its back-off, and 429 or 5xx of robots.txt to 1 h later.
+Turns of hosts are kept in memory and shared by the crawler and deep search (section 7a); they pace page requests, while a stale robots.txt is fetched before a turn is claimed. A claimed turn holds the host until its request ends; a request that deep search abandons at its deadline holds the host for `timeout_secs` and the delay after the claim. 429 or 503 of a page set the turn to the end of its back-off, and 429 or 5xx of robots.txt to 1 h later.
 
 ## 3. Flows
 
@@ -316,7 +316,7 @@ fetch_timeout_ms = 2500
 deadline_ms = 4500
 ```
 
-Metrics: `gwundernas_deep_searches_total`, `gwundernas_deep_search_seconds_total`, `gwundernas_live_fetches_total`, `gwundernas_live_fetch_skips_total`, `gwundernas_live_fetch_failures_total`, `gwundernas_rerank_failures_total`. Live fetches also count in the crawler's request, response and status metrics.
+Metrics: `gwundernas_deep_searches_total`, `gwundernas_deep_search_seconds_total`, `gwundernas_live_fetches_total`, `gwundernas_live_fetch_skips_total`, `gwundernas_live_fetch_failures_total`, `gwundernas_rerank_failures_total`. Live fetches also count in the crawler's request, failure, response and status metrics.
 
 SearXNG reaches deep search as the engine `gwundernas-ai`, `disabled: true`, shortcut `gwai`, `paging: false`, timeout 5 s; a shortcut selects an engine also when it is disabled.
 
@@ -326,7 +326,7 @@ Tests:
 |---|---|
 | order | `crawl::deep_search_orders_by_the_reranker`: order, request body, key, one request to a host at a time |
 | R5 | `crawl::deep_search_drops_vanished_pages_and_pages_that_opt_out`: 404, `X-Robots-Tag: noindex` |
-| R7 | `crawl::deep_search_obeys_robots_txt_and_the_request_interval`; `crawl::deep_search_reads_at_most_the_page_limit`; `crawl::deep_search_keeps_the_stored_excerpt_of_pages_without_fresh_text`: not HTML, redirect to another host |
+| R7 | `crawl::deep_search_obeys_robots_txt_and_the_request_interval`; `crawl::deep_search_skips_a_host_in_back_off`: 429 of a page, 503 of robots.txt; `crawl::crawler_waits_for_a_back_off_met_by_deep_search`: one turns map for both; `crawl::deep_search_reads_at_most_the_page_limit`; `crawl::deep_search_keeps_the_stored_excerpt_of_pages_without_fresh_text`: not HTML, redirect to another host |
 | R2 | `crawl::deep_search_answers_in_time_when_a_site_is_slow`; `crawl::deep_search_keeps_keyword_order_when_the_reranker_is_late_or_fails` |
 | API | `crawl::serves_deep_search_through_the_api`: JSON shape, page 2, `mode` values, without a reranker |
 | metrics | `metrics::renders_the_text_format` |
