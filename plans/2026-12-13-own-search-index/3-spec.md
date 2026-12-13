@@ -38,7 +38,7 @@ struct Document {
     rank: f32,
 }
 
-enum IndexOp { Put(Document), Delete(String) }
+enum IndexOp { Put(Document), Delete(String), DeleteHost(String) }
 
 struct SearchResult { url: String, title: String, content: String, score: f32 }
 ```
@@ -55,10 +55,10 @@ Host:
 |---|---|---|
 | Pending | root page in English or German | Active |
 | Pending | root page in another language with an English or German `hreflang` alternate on the same host | Active; the alternate is queued as a root |
-| Pending | root page in another language without such an alternate, not HTML, 4xx or other refusal, or robots.txt disallows the root | Excluded |
+| Pending | root page in another language without such an alternate, not HTML, 4xx, or robots.txt disallows the root | Excluded |
 | Pending | root page answers 429 or 503 | unchanged; retried after `Retry-After`, 1 h by default, 1 min to 1 day |
 | Pending | root page redirects to another host | Excluded; the target is added as Discovered |
-| Pending | root page unreachable with every scheme | failure counted; retried after 1 h; Excluded at 3 consecutive failures |
+| Pending | root page unreachable or 5xx other than 503 with every scheme | failure counted; retried after 1 h; Excluded at 3 consecutive failures |
 | any | robots.txt answers 5xx or 429, or its body fails | unchanged, next session after 1 h |
 | any | robots.txt cannot be parsed | Excluded |
 | any | robots.txt unreachable with every scheme | failure counted, Excluded at 3 consecutive failures, next session after 1 h |
@@ -66,16 +66,18 @@ Host:
 | any | host name is `localhost`, or an address that is not public or not of `address_family` | Excluded |
 | Excluded | `add` by the owner | Pending, its URLs forgotten |
 
-A failure is not counted while no fetch at all has answered for 5 minutes; the URL is then retried after 10 minutes.
+On every transition to Excluded, `DeleteHost` removes the host's pages from the index.
+
+A failure is not counted while no fetch at all has answered for 5 minutes, or since the start before any fetch answered; the URL is then retried after 10 minutes.
 
 URL:
 
 | state | event | next state |
 |---|---|---|
 | Queued | 2xx HTML, indexable | Fetched, `next_fetch = now + recrawl_days`; `Put` to the index |
-| Queued | robots.txt disallows, not HTML, 4xx, other language, noindex, canonical elsewhere, redirect to another host | Skipped; `Delete` from the index |
+| Queued | robots.txt disallows, not HTML, 4xx, other language, noindex, canonical elsewhere, redirect to another host | Skipped; `Delete` of the URL and of the URL a same-host redirect reached |
 | Queued | 429 or 503 | Queued, retried after `Retry-After`; the session ends |
-| Queued | network error | Failed, retried after 1 day |
+| Queued | network error, or 5xx other than 503 | Failed, retried after 1 day; the index keeps the page |
 | Fetched, Failed | `next_fetch <= now` | fetched again |
 
 A host's next session is at the earliest `next_fetch` of its Queued, Fetched and Failed URLs, at least `delay` after this session; without such URLs, at `now + recrawl_days`.
@@ -92,7 +94,7 @@ loop:
   for up to session_pages URLs of host, lowest depth first, next_fetch <= now:
     if robots disallows url: Skipped; continue
     response = GET url, through the resolver that returns public addresses of address_family only
-    page = parse(response), on a blocking thread
+    page = parse(response), on a blocking thread, at most one parse per CPU
     apply URL and host transitions
     queue same-host links while the host has fewer than pages_per_host URLs and depth < max_depth
     count links to other hosts in host_links
@@ -100,7 +102,7 @@ loop:
   schedule host
   release host
 on any error of a session: next session of the host after 1 h
-when the indexer stops: the crawler stops, and the process exits with an error
+when the indexer stops: the host is postponed, all workers stop, and the process exits with an error
 ```
 
 ## 3. Flows
@@ -117,10 +119,10 @@ One process runs crawler workers, one indexer task and the HTTP API. Workers sen
 {"query": "…", "results": [{"url": "…", "title": "…", "content": "…", "score": 1.0}]}
 ```
 
-- 10 results per page, `page` from 1 to 50.
+- 10 results per page, `page` from 1 to 50; a later page is empty.
 - `lang` with primary subtag `en` or `de` searches the fields of that language; anything else searches both.
 
-`GET /status`: counts of hosts and URLs by state, and of indexed documents.
+`GET /status`: counts of hosts and URLs by state, and of indexed documents, read through a separate read-only connection.
 
 `POST /sites` with `{"hosts": ["example.org"]}`: adds hosts as in `gwundernas add`.
 
@@ -195,7 +197,7 @@ Size, measured on synthetic data: about 260 bytes per URL row and 740 bytes per 
 | `config.rs` | TOML configuration with defaults |
 | `store.rs` | SQLite schema and the transitions of section 2 |
 | `seed.rs` | reading the first `top` hosts of a host ranks file, from a path or URL, gzip |
-| `page.rs` | HTML parsing: title, meta description, robots directives of the meta tag and `X-Robots-Tag`, canonical, `hreflang` alternates, links, text, declared character set, language |
+| `page.rs` | HTML parsing: title, meta description, robots directives of the meta tag and every `X-Robots-Tag` header, canonical, `hreflang` alternates, links, text, declared character set, language |
 | `crawl.rs` | HTTP client, address policy, robots.txt, batch claims, workers, sessions |
 | `index.rs` | schema, indexer task, search |
 | `api.rs` | HTTP routes, token check |
@@ -247,7 +249,7 @@ The process runs in a container whose memory and CPU limits are set by the deplo
 | R6 | `crawl::stops_at_the_page_limit`; `crawl::excludes_a_site_in_another_language`; `crawl::follows_a_german_alternate_of_a_french_root`; `index::finds_english_and_german_stems`; `store::page_budget_counts_every_url` |
 | R7 | `crawl::crawls_english_pages_within_robots_txt`: robots.txt, user agent, external hosts not crawled; `crawl::waits_between_requests_to_a_host`: requests to a host at least the delay apart; `page::reads_directives_exactly_and_from_the_header`; `crawl::backs_off_when_the_root_is_unavailable`; `crawl::postpones_a_host_whose_robots_txt_fails`; `crawl::refuses_private_addresses`; `crawl::refuses_addresses_of_another_family` |
 | R9 | `seed`: the first `top` hosts are read, reversed host names restored, header skipped, rank decreasing |
-| section 2 | `store`: exclusion after consecutive failures only, `add` of an excluded host, scheduling without due URLs, requeue of a failed URL; `crawl::moves_a_redirected_root_to_its_target_host` |
+| section 2 | `store`: exclusion after consecutive failures only, `add` of an excluded host, scheduling without due URLs, requeue of a failed URL; `crawl::moves_a_redirected_root_to_its_target_host`; `crawl::removes_a_redirected_page_that_disappears`; `crawl::keeps_a_page_through_a_temporary_server_error`; `crawl::stops_when_the_indexer_stops`; `index::delete_removes_a_page` |
 | search | `index`: rank order, at most 2 results per host, full pages despite a dominant host, re-crawl replaces, OR fallback, page clamp |
 | parse | `page`: title, description, canonical, links, character sets, alternates, script and style text left out |
 
