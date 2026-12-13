@@ -130,7 +130,7 @@ One process runs crawler workers, one indexer task and the HTTP API. Workers sen
 
 With `api_token_file` set, every route except `/healthz` requires `Authorization: Bearer <token>`, else 401. An empty token file is refused at start.
 
-SearXNG reaches `/search` through its `json_engine`, with `results_query: results`, `url_query: url`, `title_query: title`, `content_query: content`, `paging: true`, `lang_all: all`, the token in `headers` and its `timeout` of 5 s as the deadline of R2.
+SearXNG reaches `/search` through its `json_engine`, with `results_query: results`, `url_query: url`, `title_query: title`, `content_query: content`, `paging: true`, `lang_all: all`, the token in `headers` and its `timeout` of 2 s as the browser deadline of R2.
 
 ## 5. Storage
 
@@ -259,6 +259,6 @@ The crawl tests run against local HTTP servers started by the test, with `allow_
 
 1. This pull request: the specification and the first version: seed, crawl, index, search, API, container image, CI. No language model, no live fetch, no site layer.
 2. Deployment in the owner's infrastructure repository, and SearXNG's engine `gwundernas`.
-3. Live fetch and reranking with a resident language model.
+3. Live fetch and reranking with a resident language model, for agents over MCP and an opt-in engine `gwundernas-ai`.
 4. Own link graph ranking from `host_links`, and crawling of hosts it discovers.
 5. Site layer.

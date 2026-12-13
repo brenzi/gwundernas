@@ -5,7 +5,8 @@ All decisions were made in conversation on 2026-12-13.
 ## Purpose and users
 
 - D1 (R1). The own index serves the owner in a browser and the agents over MCP.
-- D2 (R2). A search answers within 5 seconds; slower than today is accepted.
+- D2 (R2). A search of an agent answers within 5 seconds; slower than today is accepted.
+- D21 (R2). In the browser, SearXNG waits for gwundernas at most 2 seconds; language-model steps run only for agents over MCP and for an opt-in shortcut.
 - D3 (R1). The own index is added to SearXNG beside all existing engines; SearXNG stays on its host.
 - D4 (R1, Q2). The existing engines are asked on every search, as today.
 

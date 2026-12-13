@@ -52,7 +52,7 @@ engines:
     url_query: url
     title_query: title
     content_query: content
-    timeout: 5.0
+    timeout: 2.0
 ```
 
 ## Crawler

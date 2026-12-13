@@ -30,7 +30,7 @@ Every search of the owner and of the agents depends on the large search engines,
 ## 5. Principles and rules
 
 - R1 (U1, U2, U3). The own index is one more engine of SearXNG; the existing engines stay and are asked on every search, as today.
-- R2 (U2, U7). The query service answers within 5 seconds; without a loaded model it answers from the keyword index alone.
+- R2 (U1, U2, U7). A search in the browser is answered from the keyword index within 2 seconds. Language-model steps run only for agents over MCP and for an engine the owner chooses explicitly, within 5 seconds in total; without a loaded model the keyword index answers alone.
 - R11 (U7). Language models are optional: they rewrite queries, reorder results and describe sites; every function has a path without them.
 - R3 (U2, U6). Only models that stay loaded on the index host take part in a query.
 - R4 (U1, U2). Everything new runs on one host, the index host; SearXNG stays where it runs.
