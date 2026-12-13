@@ -9,7 +9,11 @@ enum HostState { Pending, Active, Excluded }
 
 enum UrlState { Queued, Fetched, Failed, Skipped }
 
-struct HostRow { state: HostState, rank: f32, robots: Option<String>, robots_fetched: Option<i64> }
+enum Source { Seed, Added, Discovered }
+
+enum Scheme { Https, Http }
+
+struct HostRow { state: HostState, rank: f32, next_fetch: i64 }
 
 struct DueUrl { url: String, depth: u32 }
 
@@ -19,6 +23,7 @@ struct Parsed {
     text: String,
     links: Vec<Url>,
     canonical: Option<Url>,
+    alternates: Vec<(Language, Url)>,
     noindex: bool,
     nofollow: bool,
 }
@@ -33,12 +38,14 @@ struct Document {
     rank: f32,
 }
 
+enum IndexOp { Put(Document), Delete(String) }
+
 struct SearchResult { url: String, title: String, content: String, score: f32 }
 ```
 
-A host is its lower-case name, with `:port` when the URL names a port. Its source, `seed` or `added`, is stored in the `hosts` table.
+A host is its lower-case name, with `:port` when the URL names a port. Politeness, page budget and state are kept per host.
 
-`rank` of a seed host: `1 / (1 + log10(position))`, with `position` its harmonic centrality position in the Common Crawl host ranks file. An added host has rank 0.5 or its seed rank, whichever is higher.
+`rank` of a seed host: `1 / (1 + log10(position))`, with `position` its harmonic centrality position in the Common Crawl host ranks file. An added host has rank 0.5 or its seed rank, whichever is higher. A discovered host, the target of a root redirect, has the rank of the redirecting host.
 
 ## 2. State machines
 
@@ -46,50 +53,61 @@ Host:
 
 | state | event | next state |
 |---|---|---|
-| Pending | root page in a configured language | Active |
-| Pending | root page in another language, not HTML or not 2xx, or robots.txt disallows the root | Excluded |
-| Pending | root page redirects to another host | Excluded; the target host is added as a seed with the same rank |
-| Pending | root page unreachable with every scheme, 3 times, an hour apart | Excluded |
-| any | robots.txt answers 5xx or 429 | unchanged, next session after an hour |
-| any | robots.txt unreachable with every scheme | failure counted, Excluded at 3, next session after an hour |
-| Active | page limit reached | Active, no new URLs queued |
-| Excluded | `add` by the owner | Pending |
+| Pending | root page in English or German | Active |
+| Pending | root page in another language with an English or German `hreflang` alternate on the same host | Active; the alternate is queued as a root |
+| Pending | root page in another language without such an alternate, not HTML, 4xx or other refusal, or robots.txt disallows the root | Excluded |
+| Pending | root page answers 429 or 503 | unchanged; retried after `Retry-After`, 1 h by default, 1 min to 1 day |
+| Pending | root page redirects to another host | Excluded; the target is added as Discovered |
+| Pending | root page unreachable with every scheme | failure counted; retried after 1 h; Excluded at 3 consecutive failures |
+| any | robots.txt answers 5xx or 429, or its body fails | unchanged, next session after 1 h |
+| any | robots.txt cannot be parsed | Excluded |
+| any | robots.txt unreachable with every scheme | failure counted, Excluded at 3 consecutive failures, next session after 1 h |
+| any | a page is fetched | failure count reset |
+| any | host name is `localhost`, or an address that is not public | Excluded |
+| Excluded | `add` by the owner | Pending, its URLs forgotten |
+
+A failure is not counted while no fetch at all has answered for 5 minutes; the URL is then retried after 10 minutes.
 
 URL:
 
 | state | event | next state |
 |---|---|---|
-| Queued | 2xx HTML, indexable | Fetched, `next_fetch = now + recrawl_days` |
-| Queued | robots.txt disallows, not HTML, other language, noindex, redirect to another host | Skipped |
-| Queued | network error or non-2xx | Failed |
-| Fetched | `next_fetch <= now` | eligible again, as Queued |
+| Queued | 2xx HTML, indexable | Fetched, `next_fetch = now + recrawl_days`; `Put` to the index |
+| Queued | robots.txt disallows, not HTML, 4xx, other language, noindex, canonical elsewhere, redirect to another host | Skipped; `Delete` from the index |
+| Queued | 429 or 503 | Queued, retried after `Retry-After`; the session ends |
+| Queued | network error | Failed, retried after 1 day |
+| Fetched, Failed | `next_fetch <= now` | fetched again |
+
+A host's next session is at the earliest `next_fetch` of its Queued, Fetched and Failed URLs, at least `delay` after this session; without such URLs, at `now + recrawl_days`.
 
 Crawl session of one worker:
 
 ```
 loop:
-  host = next host: state Pending or Active, next_fetch <= now, not claimed, highest rank
+  host = next from a batch of up to 1,000 due hosts, highest rank first, not claimed
   claim host
   robots = cached robots.txt of host, refreshed after 24 h
   delay = max(config.host_delay, robots crawl-delay capped at 60 s)
-  if host has no URL: queue root
+  if host has no URL: queue root of the first scheme
   for up to session_pages URLs of host, lowest depth first, next_fetch <= now:
     if robots disallows url: Skipped; continue
-    response = GET url
-    page = parse(response)
+    response = GET url, through the resolver that returns public addresses only
+    page = parse(response), on a blocking thread
     apply URL and host transitions
-    if page indexable: send to indexer
-    queue same-host links while host.pages + queued < pages_per_host and depth < max_depth
-    sleep delay
-  host.next_fetch = now + delay
+    queue same-host links while the host has fewer than pages_per_host URLs and depth < max_depth
+    count links to other hosts in host_links
+    wait delay, or stop
+  schedule host
   release host
+on any error of a session: next session of the host after 1 h
+when the indexer stops: the crawler stops, and the process exits with an error
 ```
 
 ## 3. Flows
 
 ![Crawling and indexing](images/3-01-pipeline.svg)
 
-One process runs crawler workers, one indexer task and the HTTP API. Workers send pages to the indexer over a bounded channel; the indexer commits every `commit_secs`; the API reads the index through a reader that reloads after each commit.
+One process runs crawler workers, one indexer task and the HTTP API. Workers send `IndexOp`s to the indexer over a bounded channel; the indexer commits every `commit_secs` and at shutdown; the API reads the index through a reader that reloads after each commit. A URL is marked Fetched when its page is sent, before the commit; the deployment gives the process enough time to stop for its last commit.
 
 ## 4. API
 
@@ -99,8 +117,8 @@ One process runs crawler workers, one indexer task and the HTTP API. Workers sen
 {"query": "…", "results": [{"url": "…", "title": "…", "content": "…", "score": 1.0}]}
 ```
 
-- 10 results per page, `page` from 1.
-- `lang=en` or `de` searches the fields of that language; anything else searches both.
+- 10 results per page, `page` from 1 to 50.
+- `lang` with primary subtag `en` or `de` searches the fields of that language; anything else searches both.
 
 `GET /status`: counts of hosts and URLs by state, and of indexed documents.
 
@@ -108,9 +126,9 @@ One process runs crawler workers, one indexer task and the HTTP API. Workers sen
 
 `GET /healthz`: `ok`.
 
-With `api_token_file` set, every route except `/healthz` requires `Authorization: Bearer <token>`, else 401.
+With `api_token_file` set, every route except `/healthz` requires `Authorization: Bearer <token>`, else 401. An empty token file is refused at start.
 
-SearXNG reaches `/search` through its `json_engine`, with `results_query: results`, `url_query: url`, `title_query: title`, `content_query: content`, `paging: true`, `lang_all: all` and the token in `headers`.
+SearXNG reaches `/search` through its `json_engine`, with `results_query: results`, `url_query: url`, `title_query: title`, `content_query: content`, `paging: true`, `lang_all: all`, the token in `headers` and its `timeout` of 5 s as the deadline of R2.
 
 ## 5. Storage
 
@@ -122,14 +140,16 @@ CREATE TABLE hosts (
   rank REAL NOT NULL,
   source TEXT NOT NULL,
   state TEXT NOT NULL,
-  language TEXT,
-  pages INTEGER NOT NULL DEFAULT 0,
   failures INTEGER NOT NULL DEFAULT 0,
-  robots TEXT,
-  robots_fetched INTEGER,
   next_fetch INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX hosts_due ON hosts (state, next_fetch, rank);
+CREATE INDEX hosts_rank ON hosts (rank DESC);
+
+CREATE TABLE robots (
+  host TEXT PRIMARY KEY,
+  text TEXT NOT NULL,
+  fetched INTEGER NOT NULL
+);
 
 CREATE TABLE urls (
   url TEXT PRIMARY KEY,
@@ -149,7 +169,7 @@ CREATE TABLE host_links (
 );
 ```
 
-`host_links` records links between hosts for the own link graph of a later step.
+`host_links` records links between hosts for the own link graph of a later step; the first version crawls seeded, added and discovered hosts only.
 
 `<data_dir>/index/`: tantivy index:
 
@@ -163,7 +183,9 @@ CREATE TABLE host_links (
 | body_en, body_de | text, stemmed | frequencies only | no |
 | rank | f64, fast | no | no |
 
-A page fills the title and body fields of its language only. Tokenizers: simple tokenizer, long-token removal, lower-casing, the Snowball stemmer of the language, ASCII folding.
+A page fills the title and body fields of its language only. Tokenizers: simple tokenizer, long-token removal, lower-casing, the Snowball stemmer of the language, ASCII folding. Without positions in the body, a quoted phrase matches titles only.
+
+Size, measured on synthetic data: about 260 bytes per URL row and 740 bytes per indexed document of 150 words; 100 million pages take about 100 GB.
 
 ## 6. Changes by module
 
@@ -172,11 +194,11 @@ A page fills the title and body fields of its language only. Tokenizers: simple 
 | `main.rs` | commands: `seed`, `add`, `run`, `search`, `status` |
 | `config.rs` | TOML configuration with defaults |
 | `store.rs` | SQLite schema and the transitions of section 2 |
-| `seed.rs` | reading the first `top` lines of a host ranks file, from a path or URL, gzip |
-| `page.rs` | HTML parsing: title, meta description, meta robots, canonical, links, text, language |
-| `crawl.rs` | HTTP client, robots.txt, workers, sessions |
+| `seed.rs` | reading the first `top` hosts of a host ranks file, from a path or URL, gzip |
+| `page.rs` | HTML parsing: title, meta description, robots directives of the meta tag and `X-Robots-Tag`, canonical, `hreflang` alternates, links, text, declared character set, language |
+| `crawl.rs` | HTTP client, public address policy, robots.txt, batch claims, workers, sessions |
 | `index.rs` | schema, indexer task, search |
-| `api.rs` | HTTP routes |
+| `api.rs` | HTTP routes, token check |
 
 Configuration defaults:
 
@@ -187,7 +209,7 @@ contact_url = "https://github.com/brenzi/gwundernas"
 # api_token_file = "/run/secrets/gwundernas-token"
 
 [crawl]
-workers = 64
+workers = 256
 host_delay_secs = 5
 session_pages = 10
 pages_per_host = 200
@@ -196,41 +218,44 @@ max_page_bytes = 2000000
 timeout_secs = 20
 recrawl_days = 30
 schemes = ["https", "http"]
+allow_private_addresses = false
 
 [index]
 writer_memory_mb = 512
 commit_secs = 60
 ```
 
-User agent: `gwundernas/<version> (+<contact_url>)`.
+256 workers at one request per 5 s fetch about 4.4 million pages a day, 100 million pages in about 23 days, within `recrawl_days`.
+
+User agent: `gwundernas/<version> (+<contact_url>)`. robots.txt rules and meta robots or `X-Robots-Tag` directives for the agent `gwundernas` apply. The crawler ignores proxy variables of the environment; the deployment routes its traffic through a VPN.
 
 Search:
-1. Parse the query leniently over the title and body fields of the requested languages, title boosted 3, terms joined by AND.
-2. With no hit, parse again with terms joined by OR.
-3. Collect `page * 50` candidates, scored `bm25 * (1 + rank)`.
-4. Keep at most 2 results per host, in score order; return results `(page - 1) * 10` to `page * 10`.
+1. Parse the query leniently over the title and body fields of the requested languages, title boosted 3, terms joined by AND; with no hit, terms joined by OR.
+2. Collect `page * 50` candidates, scored `bm25 * (1 + rank)`.
+3. Keep at most 2 results per host, in score order; while fewer than `page * 10` remain and more candidates exist, collect four times as many, up to 5,000.
+4. Return results `(page - 1) * 10` to `page * 10`.
 
-The process runs in a container whose memory limit is set by the deployment; `writer_memory_mb` bounds the indexer, and the reader uses the page cache within that limit.
+The process runs in a container whose memory and CPU limits are set by the deployment; `writer_memory_mb` bounds the indexer, and the reader uses the page cache within that limit.
 
 ## 7. Tests
 
 | rule | test |
 |---|---|
-| R1, R2 | `api`: `/search` returns the JSON shape of section 4; a request without the token gets 401 |
-| R5 | `index`: a stored document holds title and excerpt, no body |
-| R6 | `crawl`: a site with 5 pages and `pages_per_host = 3` gets 3 pages indexed; a French page is not indexed; an external link is not crawled |
-| R7 | `crawl`: a path disallowed by robots.txt is not fetched; every request carries the user agent |
-| R9 | `seed`: the first `top` lines are read, reversed host names restored, header skipped, rank decreasing |
-| R6 | `index`: an English query finds a page by its stem; a German query finds a German page by its stem; `crawl`: a site whose root page is French is excluded |
-| search | `index`: a higher-ranked host is ordered first at equal text score; at most 2 results per host; a re-crawled URL replaces its document; OR fallback when AND has no hit |
-| parse | `page`: title, description, noindex, nofollow, canonical, links resolved, script and style text left out |
+| R1, R2 | `crawl::serves_the_api_behind_a_token`: JSON shape, 401 without the token, `lang`, `/status`, `/sites`, `/healthz` |
+| R5 | `index::stores_title_and_excerpt_but_not_body`; `index::delete_removes_a_page`; `crawl::removes_pages_that_disappear` |
+| R6 | `crawl::stops_at_the_page_limit`; `crawl::excludes_a_site_in_another_language`; `crawl::follows_a_german_alternate_of_a_french_root`; `index::finds_english_and_german_stems`; `store::page_budget_counts_every_url` |
+| R7 | `crawl::crawls_english_pages_within_robots_txt`: robots.txt, user agent, external hosts not crawled; `crawl::waits_between_requests_to_a_host`: requests to a host at least the delay apart; `page::reads_directives_exactly_and_from_the_header`; `crawl::backs_off_when_the_root_is_unavailable`; `crawl::postpones_a_host_whose_robots_txt_fails`; `crawl::refuses_private_addresses` |
+| R9 | `seed`: the first `top` hosts are read, reversed host names restored, header skipped, rank decreasing |
+| section 2 | `store`: exclusion after consecutive failures only, `add` of an excluded host, scheduling without due URLs, requeue of a failed URL; `crawl::moves_a_redirected_root_to_its_target_host` |
+| search | `index`: rank order, at most 2 results per host, full pages despite a dominant host, re-crawl replaces, OR fallback, page clamp |
+| parse | `page`: title, description, canonical, links, character sets, alternates, script and style text left out |
 
-The crawl tests run against a local HTTP server started by the test.
+The crawl tests run against local HTTP servers started by the test, with `allow_private_addresses = true`, except the test of that rule.
 
 ## 8. Order of work
 
 1. This pull request: the specification and the first version: seed, crawl, index, search, API, container image, CI. No language model, no live fetch, no site layer.
-2. Deployment in the owner's infrastructure repository, and SearXNG's engine `gwundernas`.
+2. Deployment in the owner's infrastructure repository, through the VPN, and SearXNG's engine `gwundernas`.
 3. Live fetch and reranking with a resident language model.
-4. Own link graph ranking from `host_links`.
+4. Own link graph ranking from `host_links`, and crawling of hosts it discovers.
 5. Site layer.
