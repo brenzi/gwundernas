@@ -128,6 +128,17 @@ One process runs crawler workers, one indexer task and the HTTP API. Workers sen
 
 `GET /healthz`: `ok`.
 
+With `metrics_listen` set, a second listener serves `GET /metrics` in Prometheus' text format, without a token; the deployment keeps it off the public API:
+
+| metric | type |
+|---|---|
+| `gwundernas_sessions_total`, `gwundernas_robots_requests_total`, `gwundernas_page_requests_total`, `gwundernas_pages_indexed_total`, `gwundernas_request_failures_total` | counter |
+| `gwundernas_request_seconds_total`, `gwundernas_response_bytes_total` (bodies after decompression) | counter |
+| `gwundernas_responses_total{status}` | counter |
+| `gwundernas_searches_total`, `gwundernas_search_seconds_total` | counter |
+| `gwundernas_documents` | gauge |
+| `gwundernas_hosts{state}`, `gwundernas_urls{state}`, counted every 5 minutes | gauge |
+
 With `api_token_file` set, every route except `/healthz` requires `Authorization: Bearer <token>`, else 401. An empty token file is refused at start.
 
 SearXNG reaches `/search` through its `json_engine`, with `results_query: results`, `url_query: url`, `title_query: title`, `content_query: content`, `paging: true`, `lang_all: all`, the token in `headers` and its `timeout` of 2 s as the browser deadline of R2.
@@ -201,12 +212,14 @@ Size, measured on synthetic data: about 260 bytes per URL row and 740 bytes per 
 | `crawl.rs` | HTTP client, address policy, robots.txt, batch claims, workers, sessions |
 | `index.rs` | schema, indexer task, search |
 | `api.rs` | HTTP routes, token check |
+| `metrics.rs` | Prometheus text format, counts refreshed every 5 minutes |
 
 Configuration defaults:
 
 ```toml
 data_dir = "data"
 listen = "127.0.0.1:8090"
+# metrics_listen = "127.0.0.1:9108"
 contact_url = "https://github.com/brenzi/gwundernas"
 # api_token_file = "/run/secrets/gwundernas-token"
 
@@ -250,6 +263,7 @@ The process runs in a container whose memory and CPU limits are set by the deplo
 | R7 | `crawl::crawls_english_pages_within_robots_txt`: robots.txt, user agent, external hosts not crawled; `crawl::waits_between_requests_to_a_host`: requests to a host at least the delay apart; `page::reads_directives_exactly_and_from_the_header`; `crawl::backs_off_when_the_root_is_unavailable`; `crawl::postpones_a_host_whose_robots_txt_fails`; `crawl::refuses_private_addresses`; `crawl::refuses_addresses_of_another_family` |
 | R9 | `seed`: the first `top` hosts are read, reversed host names restored, header skipped, rank decreasing |
 | section 2 | `store`: exclusion after consecutive failures only, `add` of an excluded host, scheduling without due URLs, requeue of a failed URL; `crawl::moves_a_redirected_root_to_its_target_host`; `crawl::removes_a_redirected_page_that_disappears`; `crawl::keeps_a_page_through_a_temporary_server_error`; `crawl::stops_when_the_indexer_stops`; `index::delete_removes_a_page` |
+| metrics | `crawl::exposes_crawl_and_search_metrics`; `metrics::renders_the_text_format` |
 | search | `index`: rank order, at most 2 results per host, full pages despite a dominant host, re-crawl replaces, OR fallback, page clamp |
 | parse | `page`: title, description, canonical, links, character sets, alternates, script and style text left out |
 

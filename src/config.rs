@@ -9,6 +9,7 @@ use serde::Deserialize;
 pub struct Config {
     pub data_dir: PathBuf,
     pub listen: String,
+    pub metrics_listen: Option<String>,
     pub contact_url: String,
     pub api_token_file: Option<PathBuf>,
     pub crawl: CrawlConfig,
@@ -58,6 +59,7 @@ impl Default for Config {
         Config {
             data_dir: PathBuf::from("data"),
             listen: "127.0.0.1:8090".into(),
+            metrics_listen: None,
             contact_url: "https://github.com/brenzi/gwundernas".into(),
             api_token_file: None,
             crawl: CrawlConfig::default(),

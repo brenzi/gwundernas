@@ -1,22 +1,23 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tokio::sync::{mpsc, watch};
 
-use gwundernas::api::{Api, router};
+use gwundernas::api::{Api, SearchStats, router};
 use gwundernas::config::Config;
-use gwundernas::crawl::{self, Crawler, Finish};
+use gwundernas::crawl::{self, Crawler, Finish, Stats, Totals};
 use gwundernas::index::{SearchIndex, run_indexer};
+use gwundernas::metrics::{self, Metrics};
 use gwundernas::page::Language;
 use gwundernas::store::{Source, Store};
 use gwundernas::{normalize_hosts, seed};
 
 const DOCUMENT_QUEUE: usize = 1024;
 const PROGRESS_EVERY: Duration = Duration::from_secs(60);
+const COUNTS_EVERY: Duration = Duration::from_secs(300);
 
 #[derive(Parser)]
 #[command(version, about = "A web crawler and search index for SearXNG")]
@@ -133,7 +134,31 @@ async fn run(config: Config) -> anyhow::Result<()> {
             result
         }
     });
-    let progress = tokio::spawn(report_progress(Arc::clone(&crawler)));
+    let progress = tokio::spawn(report_progress(Arc::clone(&crawler.stats)));
+    let search_stats = Arc::new(SearchStats::default());
+    let metrics_server = match &config.metrics_listen {
+        Some(address) => {
+            let counts = Arc::default();
+            let refresh = tokio::spawn(metrics::refresh_counts(
+                Arc::clone(&store),
+                Arc::clone(&counts),
+                COUNTS_EVERY,
+            ));
+            let listener = tokio::net::TcpListener::bind(address)
+                .await
+                .with_context(|| format!("listening on {address}"))?;
+            tracing::info!(metrics = address, "serving metrics");
+            let router = metrics::router(Metrics {
+                crawl: Arc::clone(&crawler.stats),
+                search: Arc::clone(&search_stats),
+                index: Arc::clone(&index),
+                counts,
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, router).await });
+            vec![refresh.abort_handle(), server.abort_handle()]
+        }
+        None => Vec::new(),
+    };
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .with_context(|| format!("listening on {}", config.listen))?;
@@ -142,6 +167,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         index,
         store,
         token: config.api_token()?,
+        stats: search_stats,
     };
     axum::serve(listener, router(api))
         .with_graceful_shutdown(async move {
@@ -153,6 +179,9 @@ async fn run(config: Config) -> anyhow::Result<()> {
         })
         .await?;
     progress.abort();
+    for task in metrics_server {
+        task.abort();
+    }
     let crawled = crawling.await?;
     drop(crawler);
     indexer.await??;
@@ -161,24 +190,26 @@ async fn run(config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn report_progress(crawler: Arc<Crawler>) {
+async fn report_progress(stats: Arc<Stats>) {
     let mut ticker = tokio::time::interval(PROGRESS_EVERY);
     ticker.tick().await;
+    let mut previous = Totals::default();
     loop {
         ticker.tick().await;
-        let stats = &crawler.stats;
-        let fetched = stats.fetched.swap(0, Ordering::Relaxed);
-        let robots = stats.robots.swap(0, Ordering::Relaxed);
-        let request_ms = stats.request_ms.swap(0, Ordering::Relaxed);
+        let current = stats.totals();
+        let fetched = current.fetched - previous.fetched;
+        let robots = current.robots - previous.robots;
+        let request_ms = current.request_ms - previous.request_ms;
         tracing::info!(
-            sessions = stats.sessions.swap(0, Ordering::Relaxed),
+            sessions = current.sessions - previous.sessions,
             robots,
             fetched,
-            indexed = stats.indexed.swap(0, Ordering::Relaxed),
-            failed = stats.failed.swap(0, Ordering::Relaxed),
+            indexed = current.indexed - previous.indexed,
+            failed = current.failed - previous.failed,
             average_request_ms = request_ms / (fetched + robots).max(1),
             "last minute"
         );
+        previous = current;
     }
 }
 

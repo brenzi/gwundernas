@@ -107,6 +107,7 @@ fn config(data_dir: &std::path::Path, pages_per_host: u32) -> Config {
 struct Crawl {
     index: Arc<SearchIndex>,
     store: Arc<Store>,
+    stats: Arc<gwundernas::crawl::Stats>,
 }
 
 async fn crawl(config: Config, hosts: &[&str]) -> Crawl {
@@ -138,9 +139,14 @@ async fn crawl(config: Config, hosts: &[&str]) -> Crawl {
     .await
     .expect("crawl finishes")
     .unwrap();
+    let stats = Arc::clone(&crawler.stats);
     drop(crawler);
     indexer.await.unwrap().unwrap();
-    Crawl { index, store }
+    Crawl {
+        index,
+        store,
+        stats,
+    }
 }
 
 fn paths(index: &SearchIndex, query: &str, host: &str) -> Vec<String> {
@@ -426,6 +432,7 @@ async fn serves_the_api_behind_a_token() {
         index: crawl.index,
         store: crawl.store,
         token: Some("secret".into()),
+        stats: Arc::default(),
     }))
     .await;
     let client = reqwest::Client::new();
@@ -609,4 +616,51 @@ async fn stops_when_the_indexer_stops() {
             .is::<gwundernas::crawl::IndexerStopped>()
     );
     assert!(store.host(&host).unwrap().unwrap().next_fetch > now() + 3000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exposes_crawl_and_search_metrics() {
+    let (host, _) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    let counts = Arc::new(std::sync::RwLock::new(Some(crawl.store.counts().unwrap())));
+    let search = Arc::new(gwundernas::api::SearchStats::default());
+    let api = serve(router(Api {
+        index: Arc::clone(&crawl.index),
+        store: Arc::clone(&crawl.store),
+        token: None,
+        stats: Arc::clone(&search),
+    }))
+    .await;
+    let metrics = serve(gwundernas::metrics::router(gwundernas::metrics::Metrics {
+        crawl: crawl.stats,
+        search,
+        index: crawl.index,
+        counts,
+    }))
+    .await;
+    reqwest::get(format!("http://{api}/search?q=glacier"))
+        .await
+        .unwrap();
+    let text = reqwest::get(format!("http://{metrics}/metrics"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let value = |name: &str| -> f64 {
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name} missing in\n{text}"))
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(value("gwundernas_pages_indexed_total"), 5.0);
+    assert_eq!(value("gwundernas_page_requests_total"), 6.0);
+    assert_eq!(value("gwundernas_robots_requests_total"), 1.0);
+    assert_eq!(value("gwundernas_responses_total{status=\"200\"}"), 6.0);
+    assert!(value("gwundernas_response_bytes_total") > 1000.0);
+    assert_eq!(value("gwundernas_documents"), 5.0);
+    assert_eq!(value("gwundernas_hosts{state=\"active\"}"), 1.0);
+    assert_eq!(value("gwundernas_searches_total"), 1.0);
 }

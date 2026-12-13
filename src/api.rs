@@ -17,6 +17,13 @@ pub struct Api {
     pub index: Arc<SearchIndex>,
     pub store: Arc<Store>,
     pub token: Option<String>,
+    pub stats: Arc<SearchStats>,
+}
+
+#[derive(Debug, Default)]
+pub struct SearchStats {
+    pub searches: std::sync::atomic::AtomicU64,
+    pub search_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,10 +104,19 @@ async fn search(
     let language = params.lang.as_deref().and_then(Language::from_code);
     let page = params.page.unwrap_or(1);
     let query = params.q.clone();
+    let stats = Arc::clone(&api.stats);
+    let started = std::time::Instant::now();
     let results = tokio::task::spawn_blocking(move || api.index.search(&query, language, page))
         .await
         .map_err(internal)?
         .map_err(internal)?;
+    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    stats
+        .searches
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    stats
+        .search_ms
+        .fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
     Ok(Json(SearchResponse {
         query: params.q,
         results,

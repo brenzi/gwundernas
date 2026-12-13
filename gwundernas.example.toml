@@ -1,5 +1,6 @@
 data_dir = "/data"
 listen = "0.0.0.0:8090"
+metrics_listen = "0.0.0.0:9108"
 contact_url = "https://github.com/brenzi/gwundernas"
 api_token_file = "/run/secrets/gwundernas-token"
 

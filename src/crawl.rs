@@ -40,12 +40,51 @@ pub struct Stats {
     pub indexed: AtomicU64,
     pub failed: AtomicU64,
     pub request_ms: AtomicU64,
+    pub response_bytes: AtomicU64,
+    statuses: Mutex<std::collections::BTreeMap<u16, u64>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub sessions: u64,
+    pub robots: u64,
+    pub fetched: u64,
+    pub indexed: u64,
+    pub failed: u64,
+    pub request_ms: u64,
+    pub response_bytes: u64,
+    pub statuses: std::collections::BTreeMap<u16, u64>,
 }
 
 impl Stats {
     fn add_request_time(&self, started: std::time::Instant) {
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.request_ms.fetch_add(elapsed, Ordering::Relaxed);
+    }
+
+    fn add_response(&self, status: u16, bytes: usize) {
+        self.response_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        if let Ok(mut statuses) = self.statuses.lock() {
+            *statuses.entry(status).or_default() += 1;
+        }
+    }
+
+    pub fn totals(&self) -> Totals {
+        Totals {
+            sessions: self.sessions.load(Ordering::Relaxed),
+            robots: self.robots.load(Ordering::Relaxed),
+            fetched: self.fetched.load(Ordering::Relaxed),
+            indexed: self.indexed.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            request_ms: self.request_ms.load(Ordering::Relaxed),
+            response_bytes: self.response_bytes.load(Ordering::Relaxed),
+            statuses: self
+                .statuses
+                .lock()
+                .map(|statuses| statuses.clone())
+                .unwrap_or_default(),
+        }
     }
 }
 
@@ -66,7 +105,7 @@ pub struct Crawler {
     schedule: Mutex<Schedule>,
     last_response: AtomicI64,
     parses: tokio::sync::Semaphore,
-    pub stats: Stats,
+    pub stats: Arc<Stats>,
 }
 
 #[derive(Default)]
@@ -264,7 +303,7 @@ impl Crawler {
             parses: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(4, |cores| cores.get()),
             ),
-            stats: Stats::default(),
+            stats: Arc::default(),
         })
     }
 
@@ -513,7 +552,12 @@ impl Crawler {
                 }
                 let text = if status.is_success() {
                     match read_capped(response, ROBOTS_MAX_BYTES).await {
-                        Ok(body) => String::from_utf8_lossy(&body).into_owned(),
+                        Ok(body) => {
+                            self.stats
+                                .response_bytes
+                                .fetch_add(body.len() as u64, Ordering::Relaxed);
+                            String::from_utf8_lossy(&body).into_owned()
+                        }
                         Err(error) => {
                             tracing::debug!(host, "robots.txt body failed: {error}");
                             return Ok(Robots::Unavailable);
@@ -788,6 +832,7 @@ impl Crawler {
             .as_deref()
             .is_some_and(|value| value.to_ascii_lowercase().contains("text/html"));
         if !response.status().is_success() || !html {
+            self.stats.add_response(status, 0);
             return Ok(Fetched::Refused {
                 url: response.url().clone(),
                 status,
@@ -803,12 +848,15 @@ impl Crawler {
             .collect();
         let final_url = response.url().clone();
         match read_capped(response, self.config.crawl.max_page_bytes).await {
-            Ok(body) => Ok(Fetched::Page {
-                url: final_url,
-                status,
-                html: page::decode(&body, content_type.as_deref()),
-                robots,
-            }),
+            Ok(body) => {
+                self.stats.add_response(status, body.len());
+                Ok(Fetched::Page {
+                    url: final_url,
+                    status,
+                    html: page::decode(&body, content_type.as_deref()),
+                    robots,
+                })
+            }
             Err(error) => {
                 tracing::debug!(url, "body failed: {error}");
                 Ok(Fetched::Unreachable)

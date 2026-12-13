@@ -39,6 +39,10 @@ Every setting has a default; [`gwundernas.example.toml`](gwundernas.example.toml
 
 With `api_token_file` set, every route except `/healthz` requires `Authorization: Bearer <token>`.
 
+## Metrics
+
+With `metrics_listen` set, `GET /metrics` on that address serves Prometheus metrics without a token: sessions, robots.txt and page requests, indexed pages, failures, responses by HTTP status, request time, response bytes, searches and search time, documents in the index, and hosts and URLs by state, counted every 5 minutes. Keep that address private.
+
 ## SearXNG
 
 ```yaml

@@ -50,7 +50,7 @@ pub struct DueUrl {
     pub depth: u32,
 }
 
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Counts {
     pub hosts: HashMap<String, i64>,
     pub urls: HashMap<String, i64>,
