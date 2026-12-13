@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+
+permissions:
+  contents: write
+
+jobs:
+  binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-14
+    runs-on: ${{ matrix.runner }}
+    env:
+      TAG: ${{ github.event.release.tag_name || 'v0.0.0-test' }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: check the tag against the version
+        if: github.event_name == 'release'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "$TAG" = "v$version" || { echo "tag $TAG does not match version $version"; exit 1; }
+      - run: cargo build --release --locked
+      - name: package
+        run: |
+          name="gwundernas-$TAG-$TARGET"
+          mkdir "$name"
+          cp target/release/gwundernas README.md LICENSE gwundernas.example.toml "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          "./$name/gwundernas" --version
+      - name: upload to the release
+        if: github.event_name == 'release'
+        run: gh release upload "$TAG" "gwundernas-$TAG-$TARGET.tar.gz" "gwundernas-$TAG-$TARGET.tar.gz.sha256" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}

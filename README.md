@@ -8,6 +8,10 @@ A web crawler and search index that SearXNG asks as one more search engine, besi
 
 The plan and its decisions are in [`plans/`](plans/2026-12-13-own-search-index/).
 
+## Install
+
+Download the archive for your system from the [releases](https://github.com/brenzi/gwundernas/releases): Linux on x86_64 or aarch64 (glibc 2.35 or later), or macOS on Apple silicon. Check it against its `.sha256` file, unpack it and run `./gwundernas --help`. Or build it with `cargo build --release`, or use the container image below.
+
 ## Commands
 
 ```sh
