@@ -105,7 +105,7 @@ async fn museum(
             ),
             _ => room(&path),
         },
-        "b" | "c" | "d" | "private/x" => room(&path),
+        "b" | "c" | "d" | "e" | "private/x" => room(&path),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -136,14 +136,14 @@ async fn museum_site() -> (String, Shared) {
     (serve(app).await, site)
 }
 
-fn config(data_dir: &std::path::Path, pages_per_host: u32) -> Config {
+fn config(data_dir: &std::path::Path, page_budget: u64) -> Config {
     let mut config = Config {
         data_dir: data_dir.to_path_buf(),
         ..Config::default()
     };
     config.crawl.workers = 2;
     config.crawl.host_delay_secs = 0.0;
-    config.crawl.pages_per_host = pages_per_host;
+    config.crawl.page_budget = page_budget;
     config.crawl.schemes = vec![Scheme::Http];
     config.crawl.timeout_secs = 5;
     config.crawl.allow_private_addresses = true;
@@ -285,7 +285,7 @@ async fn waits_between_requests_to_a_host() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stops_at_the_page_limit() {
+async fn stops_at_the_page_budget() {
     let (host, site) = museum_site().await;
     let data = tempfile::tempdir().unwrap();
     let crawl = crawl(config(data.path(), 3), &[host.as_str()]).await;
@@ -294,6 +294,52 @@ async fn stops_at_the_page_limit() {
         site.requests.lock().unwrap().len(),
         4,
         "robots.txt and three pages"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fills_the_place_of_a_skipped_page() {
+    let (host, site) = museum_site().await;
+    change(&site, "hidden");
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 3), &[host.as_str()]).await;
+    assert_eq!(crawl.index.documents(), 3);
+    assert_eq!(paths(&crawl.index, "exhibit", &host), ["/b", "/c"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admits_a_page_that_another_site_links_to() {
+    let (museum, _) = museum_site().await;
+    let room = format!("http://{museum}/e");
+    let linking = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&linking);
+    let guide = serve(Router::new().route(
+        "/",
+        get(move || {
+            let link = if flag.load(Ordering::Relaxed) {
+                format!(r#"<a href="{room}">room e</a>"#)
+            } else {
+                String::new()
+            };
+            async move { html("Guide", &format!("<p>{ENGLISH}</p>{link}")) }
+        }),
+    ))
+    .await;
+    let data = tempfile::tempdir().unwrap();
+    let first = crawl(config(data.path(), 6), &[museum.as_str(), guide.as_str()]).await;
+    assert_eq!(paths(&first.index, "exhibit", &museum), ["/a", "/b"]);
+    linking.store(true, Ordering::Relaxed);
+    recrawl_now(&first.store, &guide, &[""]).await;
+    drop(first);
+    let second = crawl(config(data.path(), 6), &[]).await;
+    second.store.postpone_host(&museum, 0).unwrap();
+    drop(second);
+    let third = crawl(config(data.path(), 6), &[]).await;
+    assert_eq!(paths(&third.index, "exhibit", &museum), ["/a", "/e"]);
+    assert_eq!(
+        third.index.documents(),
+        4,
+        "three pages of the museum and the guide"
     );
 }
 
@@ -592,11 +638,57 @@ async fn removes_a_redirected_page_that_disappears() {
     let data = tempfile::tempdir().unwrap();
     let first = crawl(config(data.path(), 50), &[host.as_str()]).await;
     assert_eq!(paths(&first.index, "moraine", &host), ["/new"]);
-    recrawl_now(&first.store, &host, &["", "old"]).await;
+    recrawl_now(&first.store, &host, &["", "new"]).await;
     drop(first);
     gone.store(true, Ordering::Relaxed);
     let second = crawl(config(data.path(), 50), &[]).await;
     assert!(second.index.search("moraine", None, 1).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn falls_back_to_http_and_forgets_the_https_root() {
+    let (host, _) = museum_site().await;
+    let data = tempfile::tempdir().unwrap();
+    let mut config = config(data.path(), 50);
+    config.crawl.schemes = vec![Scheme::Https, Scheme::Http];
+    let crawl = crawl(config, &[host.as_str()]).await;
+    assert_eq!(
+        crawl.store.host(&host).unwrap().unwrap().state,
+        HostState::Active
+    );
+    assert_eq!(crawl.index.documents(), 5);
+    let kept = crawl.store.due_urls(&host, i64::MAX, 50, 50).unwrap();
+    assert!(
+        kept.iter().all(|url| url.url.starts_with("http://")),
+        "{kept:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn excludes_a_host_whose_root_redirects_where_robots_txt_disallows() {
+    let app = Router::new()
+        .route(
+            "/robots.txt",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    "User-agent: *\nDisallow: /private\n",
+                )
+            }),
+        )
+        .route("/", get(|| async { Redirect::permanent("/private/") }))
+        .route(
+            "/private/",
+            get(|| async { html("Members", &format!("<p>{ENGLISH}</p>")) }),
+        );
+    let host = serve(app).await;
+    let data = tempfile::tempdir().unwrap();
+    let crawl = crawl(config(data.path(), 50), &[host.as_str()]).await;
+    assert_eq!(
+        crawl.store.host(&host).unwrap().unwrap().state,
+        HostState::Excluded
+    );
+    assert_eq!(crawl.index.documents(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -632,7 +724,7 @@ async fn keeps_a_page_through_a_temporary_server_error() {
     assert_eq!(paths(&second.index, "drumlin", &host), ["/a"]);
     let due = second
         .store
-        .due_urls(&host, now() + 2 * 86_400, 10)
+        .due_urls(&host, now() + 2 * 86_400, 50, 10)
         .unwrap();
     assert!(due.iter().any(|url| url.url.ends_with("/a")), "{due:?}");
 }

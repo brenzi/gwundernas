@@ -33,6 +33,8 @@ const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 5;
 const ROBOT_NAME: &str = "gwundernas";
 const TURNS_KEPT: usize = 10_000;
+const WEIGHTS_MAX_AGE: Duration = Duration::from_secs(600);
+const URLS_KEPT_PER_SHARED_PAGE: u32 = 4;
 
 #[derive(Default)]
 pub struct Stats {
@@ -105,6 +107,13 @@ pub struct Crawler {
     pub fetcher: Arc<Fetcher>,
     index: mpsc::Sender<IndexOp>,
     schedule: Mutex<Schedule>,
+    total_weight: Mutex<Option<(f64, Instant)>>,
+}
+
+#[derive(Default)]
+struct Outlinks {
+    hosts: HashMap<String, u32>,
+    urls: HashMap<String, String>,
 }
 
 pub struct Fetcher {
@@ -291,6 +300,15 @@ fn crawl_client(config: &Config) -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
+fn weight(rank: f32) -> f64 {
+    10f64.powf((1.0 - 1.0 / f64::from(rank)) / 2.0)
+}
+
+fn share(page_budget: u64, rank: f32, total: f64) -> u32 {
+    let weight = weight(rank);
+    ((page_budget as f64 * weight / total.max(weight)) as u32).max(1)
+}
+
 fn seconds(duration: Duration) -> i64 {
     duration.as_secs_f64().ceil() as i64
 }
@@ -323,6 +341,7 @@ impl Crawler {
             store,
             index,
             schedule: Mutex::new(Schedule::default()),
+            total_weight: Mutex::default(),
         })
     }
 
@@ -444,6 +463,7 @@ impl Crawler {
 
     async fn exclude(&self, host: &str) -> anyhow::Result<()> {
         self.store.set_host_state(host, HostState::Excluded)?;
+        self.store.prune(host, 0)?;
         self.send(IndexOp::DeleteHost(host.to_string())).await
     }
 
@@ -487,20 +507,28 @@ impl Crawler {
             }
         };
         let delay = self.fetcher.delay(&robot);
-        if !store.has_urls(host)? {
+        let share = self.host_share(row.rank)?;
+        for url in store.evict(host, share)? {
+            self.send(IndexOp::Delete(url)).await?;
+        }
+        if !store.has_root(host)? {
             if !robot.allowed("/") {
                 self.exclude(host).await?;
                 return Ok(());
             }
             let root = self.root(host, 0).context("no scheme configured")?;
-            store.queue_urls(host, &[root], 0, crawl.pages_per_host)?;
+            store.queue_urls(host, &[root], 0)?;
         }
         let mut state = row.state;
-        let mut links: HashMap<String, u32> = HashMap::new();
+        let mut outlinks = Outlinks::default();
         let mut earliest = now() + seconds(delay);
         let mut stop = stop.clone();
-        for due in store.due_urls(host, now(), crawl.session_pages)? {
+        for due in store.due_urls(host, now(), share, crawl.session_pages)? {
             if !robot.allowed(&due.url) {
+                if state == HostState::Pending {
+                    self.exclude(host).await?;
+                    return Ok(());
+                }
                 self.skip(&due, None, None).await?;
                 continue;
             }
@@ -519,7 +547,7 @@ impl Crawler {
                 break;
             }
             let visit = self
-                .visit(host, row.rank, state, delay, &due, &mut links)
+                .visit(host, row.rank, state, delay, &due, &mut outlinks)
                 .await?;
             state = visit.state;
             if let Some(until) = visit.back_off {
@@ -530,13 +558,32 @@ impl Crawler {
                 break;
             }
         }
-        store.add_host_links(host, &links)?;
+        store.add_host_links(host, &outlinks.hosts)?;
+        store.add_referrers(host, &outlinks.urls)?;
+        store.prune(host, share.saturating_mul(URLS_KEPT_PER_SHARED_PAGE))?;
         store.schedule_host(
             host,
             earliest.max(now() + next_visit_secs(delay)),
             now() + crawl.recrawl_secs(),
+            share,
         )?;
         Ok(())
+    }
+
+    fn host_share(&self, rank: f32) -> anyhow::Result<u32> {
+        let mut measured = self
+            .total_weight
+            .lock()
+            .map_err(|_| anyhow::anyhow!("total weight lock poisoned"))?;
+        let total = match *measured {
+            Some((total, at)) if at.elapsed() < WEIGHTS_MAX_AGE => total,
+            _ => {
+                let total = self.store.ranks()?.into_iter().map(weight).sum();
+                *measured = Some((total, Instant::now()));
+                total
+            }
+        };
+        Ok(share(self.config.crawl.page_budget, rank, total))
     }
 
     async fn skip(
@@ -565,7 +612,7 @@ impl Crawler {
         state: HostState,
         delay: Duration,
         due: &DueUrl,
-        links: &mut HashMap<String, u32>,
+        outlinks: &mut Outlinks,
     ) -> anyhow::Result<Visit> {
         let crawl = &self.config.crawl;
         let store = &self.store;
@@ -617,6 +664,11 @@ impl Crawler {
             }
             return stay(state);
         }
+        if url.as_str() != due.url {
+            store.move_url(host, &due.url, url.as_str(), due.depth)?;
+            self.skip(due, Some(status), None).await?;
+            return stay(state);
+        }
         let parsed = self.fetcher.parse(html, &url, robots_header).await?;
         let language = parsed.language();
         let state = match (state, language) {
@@ -635,7 +687,7 @@ impl Crawler {
                     return stay(HostState::Excluded);
                 };
                 store.set_host_state(host, HostState::Active)?;
-                store.queue_urls(host, &[alternate.to_string()], 0, crawl.pages_per_host)?;
+                store.queue_urls(host, &[alternate.to_string()], 0)?;
                 return stay(HostState::Active);
             }
             (state, _) => state,
@@ -644,24 +696,22 @@ impl Crawler {
         for link in &parsed.links {
             match host_key(link) {
                 Some(target) if target == host => same_host.push(link.to_string()),
-                Some(target) => *links.entry(target).or_default() += 1,
+                Some(target) => {
+                    *outlinks.hosts.entry(target.clone()).or_default() += 1;
+                    outlinks.urls.insert(link.to_string(), target);
+                }
                 None => {}
             }
         }
         if due.depth < crawl.max_depth {
-            store.queue_urls(host, &same_host, due.depth + 1, crawl.pages_per_host)?;
+            store.queue_urls(host, &same_host, due.depth + 1)?;
         }
         let canonical = parsed
             .canonical
             .as_ref()
             .filter(|canonical| *canonical != &url && host_key(canonical).as_deref() == Some(host));
         if let Some(canonical) = canonical {
-            store.queue_urls(
-                host,
-                &[canonical.to_string()],
-                due.depth,
-                crawl.pages_per_host,
-            )?;
+            store.move_url(host, &due.url, canonical.as_str(), due.depth)?;
         }
         let Some(language) = language.filter(|_| !parsed.noindex && canonical.is_none()) else {
             self.skip(due, Some(status), Some(&url)).await?;
@@ -709,7 +759,7 @@ impl Crawler {
                 back_off: None,
             });
         }
-        store.set_url_state(&due.url, UrlState::Failed, None, i64::MAX)?;
+        store.forget_url(&due.url)?;
         let schemes = &self.config.crawl.schemes;
         let current = schemes
             .iter()
@@ -976,6 +1026,21 @@ async fn read_capped(mut response: reqwest::Response, limit: usize) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shares_grow_with_rank_and_fill_the_budget() {
+        let ranks: Vec<f32> = (1..=10_000).map(crate::seed::rank).collect();
+        let total: f64 = ranks.iter().copied().map(weight).sum();
+        let shares: Vec<u32> = ranks
+            .iter()
+            .map(|rank| share(1_000_000, *rank, total))
+            .collect();
+        assert!(shares.windows(2).all(|pair| pair[0] >= pair[1]));
+        let sum: u64 = shares.iter().copied().map(u64::from).sum();
+        assert!((990_000..=1_000_000).contains(&sum), "{sum}");
+        assert_eq!(share(1_000_000, 0.5, 0.0), 1_000_000);
+        assert_eq!(share(10, 0.15, total), 1);
+    }
 
     #[test]
     fn tells_public_addresses_apart() {

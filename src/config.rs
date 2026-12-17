@@ -35,7 +35,7 @@ pub struct CrawlConfig {
     pub workers: usize,
     pub host_delay_secs: f32,
     pub session_pages: u32,
-    pub pages_per_host: u32,
+    pub page_budget: u64,
     pub max_depth: u32,
     pub max_page_bytes: usize,
     pub timeout_secs: u64,
@@ -102,7 +102,7 @@ impl Default for CrawlConfig {
             workers: 256,
             host_delay_secs: 5.0,
             session_pages: 10,
-            pages_per_host: 200,
+            page_budget: 100_000_000,
             max_depth: 5,
             max_page_bytes: 2_000_000,
             timeout_secs: 20,
@@ -196,7 +196,7 @@ mod tests {
     fn example_configuration_parses() {
         let config: Config = toml::from_str(include_str!("../gwundernas.example.toml")).unwrap();
         assert_eq!(config.listen, "0.0.0.0:8090");
-        assert_eq!(config.crawl.pages_per_host, 200);
+        assert_eq!(config.crawl.page_budget, 100_000_000);
         assert_eq!(config.crawl.address_family, AddressFamily::Ipv4);
     }
 

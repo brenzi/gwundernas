@@ -9,6 +9,71 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub const ADDED_RANK: f32 = 0.5;
 pub const FAILURES_BEFORE_EXCLUSION: u32 = 3;
 
+const FIRST_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS hosts (
+       host TEXT PRIMARY KEY,
+       rank REAL NOT NULL,
+       source TEXT NOT NULL,
+       state TEXT NOT NULL,
+       failures INTEGER NOT NULL DEFAULT 0,
+       next_fetch INTEGER NOT NULL DEFAULT 0
+     );
+     CREATE INDEX IF NOT EXISTS hosts_rank ON hosts (rank DESC);
+     CREATE TABLE IF NOT EXISTS robots (
+       host TEXT PRIMARY KEY,
+       text TEXT NOT NULL,
+       fetched INTEGER NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS urls (
+       url TEXT PRIMARY KEY,
+       host TEXT NOT NULL,
+       depth INTEGER NOT NULL,
+       state TEXT NOT NULL,
+       status INTEGER,
+       next_fetch INTEGER NOT NULL DEFAULT 0
+     );
+     CREATE INDEX IF NOT EXISTS urls_due ON urls (host, state, depth);
+     CREATE TABLE IF NOT EXISTS host_links (
+       source TEXT NOT NULL,
+       target TEXT NOT NULL,
+       count INTEGER NOT NULL,
+       PRIMARY KEY (source, target)
+     );";
+
+const SECOND_SCHEMA: &str = "ALTER TABLE urls ADD COLUMN referrers INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE url_referrers (
+       url TEXT NOT NULL,
+       source TEXT NOT NULL,
+       PRIMARY KEY (url, source)
+     ) WITHOUT ROWID;
+     DROP INDEX urls_due;
+     CREATE INDEX urls_order ON urls (host, depth > 0, referrers DESC, depth, state = 'queued', url);
+     DELETE FROM urls WHERE depth = 0 AND state = 'failed' AND next_fetch = 9223372036854775807;
+     PRAGMA user_version = 1;";
+
+const QUEUE: &str = "INSERT INTO urls (url, host, depth, state, referrers)
+     VALUES (?1, ?2, ?3, 'queued', (SELECT count(*) FROM url_referrers WHERE url = ?1))
+     ON CONFLICT (url) DO UPDATE SET
+       depth = min(depth, excluded.depth),
+       referrers = excluded.referrers
+     WHERE excluded.depth < depth OR excluded.referrers != referrers";
+
+macro_rules! url_order {
+    () => {
+        "depth > 0, referrers DESC, depth, state = 'queued', url"
+    };
+}
+
+macro_rules! urls_in_order {
+    () => {
+        concat!(
+            "SELECT url, depth, state, next_fetch, referrers FROM urls
+             WHERE host = ?1 AND state != 'skipped'
+             ORDER BY ",
+            url_order!()
+        )
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostState {
     Pending,
@@ -104,42 +169,20 @@ fn read_only(path: &Path) -> anyhow::Result<Connection> {
 
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Store> {
-        let connection =
+        let mut connection =
             Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.busy_timeout(std::time::Duration::from_secs(10))?;
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS hosts (
-               host TEXT PRIMARY KEY,
-               rank REAL NOT NULL,
-               source TEXT NOT NULL,
-               state TEXT NOT NULL,
-               failures INTEGER NOT NULL DEFAULT 0,
-               next_fetch INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE INDEX IF NOT EXISTS hosts_rank ON hosts (rank DESC);
-             CREATE TABLE IF NOT EXISTS robots (
-               host TEXT PRIMARY KEY,
-               text TEXT NOT NULL,
-               fetched INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS urls (
-               url TEXT PRIMARY KEY,
-               host TEXT NOT NULL,
-               depth INTEGER NOT NULL,
-               state TEXT NOT NULL,
-               status INTEGER,
-               next_fetch INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE INDEX IF NOT EXISTS urls_due ON urls (host, state, depth);
-             CREATE TABLE IF NOT EXISTS host_links (
-               source TEXT NOT NULL,
-               target TEXT NOT NULL,
-               count INTEGER NOT NULL,
-               PRIMARY KEY (source, target)
-             );",
-        )?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 =
+            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version == 0 {
+            transaction.execute_batch(FIRST_SCHEMA)?;
+            transaction.execute_batch(SECOND_SCHEMA)?;
+        }
+        transaction.commit()?;
         Ok(Store {
             connection: Mutex::new(connection),
             reader: Mutex::new(read_only(path)?),
@@ -308,24 +351,57 @@ impl Store {
         })
     }
 
-    pub fn has_urls(&self, host: &str) -> anyhow::Result<bool> {
+    pub fn ranks(&self) -> anyhow::Result<Vec<f32>> {
+        Store::read(&self.reader, |c| {
+            let mut select = c.prepare("SELECT rank FROM hosts WHERE state != 'excluded'")?;
+            let rows = select.query_map([], |row| row.get(0))?;
+            rows.collect()
+        })
+    }
+
+    pub fn has_root(&self, host: &str) -> anyhow::Result<bool> {
         self.with(|c| {
             c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM urls WHERE host = ?1)",
+                "SELECT EXISTS (SELECT 1 FROM urls WHERE host = ?1 AND depth = 0)",
                 params![host],
                 |row| row.get(0),
             )
         })
     }
 
-    pub fn due_urls(&self, host: &str, now: i64, limit: u32) -> anyhow::Result<Vec<DueUrl>> {
+    pub fn evict(&self, host: &str, share: u32) -> anyhow::Result<Vec<String>> {
         self.with(|c| {
-            let mut select = c.prepare_cached(
-                "SELECT url, depth FROM urls
-                 WHERE host = ?1 AND state IN ('queued', 'fetched', 'failed') AND next_fetch <= ?2
-                 ORDER BY depth, url LIMIT ?3",
-            )?;
-            let rows = select.query_map(params![host, now, limit], |row| {
+            let mut update = c.prepare_cached(concat!(
+                "UPDATE urls SET state = 'queued', status = NULL, next_fetch = 0
+                 WHERE url IN (SELECT url FROM (",
+                urls_in_order!(),
+                " LIMIT -1 OFFSET ?2))
+                 AND state IN ('fetched', 'failed')
+                 RETURNING url"
+            ))?;
+            let rows = update.query_map(params![host, share], |row| row.get(0))?;
+            rows.collect()
+        })
+    }
+
+    pub fn due_urls(
+        &self,
+        host: &str,
+        now: i64,
+        share: u32,
+        limit: u32,
+    ) -> anyhow::Result<Vec<DueUrl>> {
+        self.with(|c| {
+            let mut select = c.prepare_cached(concat!(
+                "SELECT url, depth FROM (",
+                urls_in_order!(),
+                " LIMIT ?3)
+                 WHERE next_fetch <= ?2
+                 ORDER BY ",
+                url_order!(),
+                " LIMIT ?4"
+            ))?;
+            let rows = select.query_map(params![host, now, share, limit], |row| {
                 Ok(DueUrl {
                     url: row.get(0)?,
                     depth: row.get(1)?,
@@ -335,37 +411,72 @@ impl Store {
         })
     }
 
-    pub fn queue_urls(
-        &self,
-        host: &str,
-        urls: &[String],
-        depth: u32,
-        pages_per_host: u32,
-    ) -> anyhow::Result<usize> {
+    pub fn prune(&self, host: &str, kept: u32) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute(
+                concat!(
+                    "DELETE FROM urls
+                     WHERE url IN (SELECT url FROM (",
+                    urls_in_order!(),
+                    " LIMIT -1 OFFSET ?2))
+                     AND state = 'queued'"
+                ),
+                params![host, kept],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn queue_urls(&self, host: &str, urls: &[String], depth: u32) -> anyhow::Result<()> {
         self.with(|c| {
             let transaction = c.transaction()?;
-            let known: u32 = transaction.query_row(
-                "SELECT count(*) FROM urls WHERE host = ?1",
-                params![host],
-                |row| row.get(0),
-            )?;
-            let mut room = pages_per_host.saturating_sub(known);
-            let mut queued = 0;
             {
-                let mut insert = transaction.prepare_cached(
-                    "INSERT OR IGNORE INTO urls (url, host, depth, state) VALUES (?1, ?2, ?3, 'queued')",
-                )?;
+                let mut queue = transaction.prepare_cached(QUEUE)?;
                 for url in urls {
-                    if room == 0 {
-                        break;
-                    }
-                    let inserted = insert.execute(params![url, host, depth])?;
-                    room -= inserted as u32;
-                    queued += inserted;
+                    queue.execute(params![url, host, depth])?;
                 }
             }
-            transaction.commit()?;
-            Ok(queued)
+            transaction.commit()
+        })
+    }
+
+    pub fn move_url(&self, host: &str, from: &str, to: &str, depth: u32) -> anyhow::Result<()> {
+        self.with(|c| {
+            let transaction = c.transaction()?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO url_referrers (url, source)
+                 SELECT ?2, source FROM url_referrers WHERE url = ?1",
+                params![from, to],
+            )?;
+            transaction.execute(QUEUE, params![to, host, depth])?;
+            transaction.commit()
+        })
+    }
+
+    pub fn add_referrers(
+        &self,
+        source: &str,
+        hosts_by_url: &HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        if hosts_by_url.is_empty() {
+            return Ok(());
+        }
+        self.with(|c| {
+            let transaction = c.transaction()?;
+            {
+                let mut refer = transaction.prepare_cached(
+                    "INSERT OR IGNORE INTO url_referrers (url, source)
+                     SELECT ?1, ?2 WHERE EXISTS
+                       (SELECT 1 FROM hosts WHERE host = ?3 AND state = 'active')",
+                )?;
+                let mut queue = transaction.prepare_cached(QUEUE)?;
+                for (url, host) in hosts_by_url {
+                    if refer.execute(params![url, source, host])? > 0 {
+                        queue.execute(params![url, host, 1])?;
+                    }
+                }
+            }
+            transaction.commit()
         })
     }
 
@@ -379,10 +490,19 @@ impl Store {
         self.with(|c| {
             c.execute(
                 "INSERT INTO urls (url, host, depth, state, next_fetch) VALUES (?1, ?2, ?3, 'queued', ?4)
-                 ON CONFLICT (url) DO UPDATE SET state = 'queued', next_fetch = ?4",
+                 ON CONFLICT (url) DO UPDATE SET
+                   state = CASE WHEN state IN ('fetched', 'failed') THEN state ELSE 'queued' END,
+                   next_fetch = ?4",
                 params![url, host, depth, next_fetch],
             )
             .map(drop)
+        })
+    }
+
+    pub fn forget_url(&self, url: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM urls WHERE url = ?1", params![url])
+                .map(drop)
         })
     }
 
@@ -402,15 +522,24 @@ impl Store {
         })
     }
 
-    pub fn schedule_host(&self, host: &str, earliest: i64, idle: i64) -> anyhow::Result<()> {
+    pub fn schedule_host(
+        &self,
+        host: &str,
+        earliest: i64,
+        idle: i64,
+        share: u32,
+    ) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE hosts SET next_fetch = max(?2, coalesce(
-                   (SELECT min(next_fetch) FROM urls
-                    WHERE host = ?1 AND state IN ('queued', 'fetched', 'failed')),
-                   ?3))
-                 WHERE host = ?1",
-                params![host, earliest, idle],
+                concat!(
+                    "UPDATE hosts SET next_fetch = max(?2, coalesce(
+                       (SELECT min(next_fetch) FROM (",
+                    urls_in_order!(),
+                    " LIMIT ?4)),
+                       ?3))
+                     WHERE host = ?1"
+                ),
+                params![host, earliest, idle, share],
             )
             .map(drop)
         })
@@ -510,7 +639,7 @@ mod tests {
             .insert_hosts(&[("a.org".into(), 0.3)], Source::Seed)
             .unwrap();
         store
-            .queue_urls("a.org", &["https://a.org/".into()], 0, 10)
+            .queue_urls("a.org", &["https://a.org/".into()], 0)
             .unwrap();
         store
             .set_url_state("https://a.org/", UrlState::Skipped, Some(503), 99)
@@ -522,7 +651,7 @@ mod tests {
             (row.state, row.rank, row.next_fetch),
             (HostState::Pending, ADDED_RANK, 0)
         );
-        assert!(!store.has_urls("a.org").unwrap());
+        assert!(store.counts().unwrap().urls.is_empty());
     }
 
     #[test]
@@ -532,51 +661,242 @@ mod tests {
             .insert_hosts(&[("a.org".into(), 0.3)], Source::Seed)
             .unwrap();
         store
-            .queue_urls("a.org", &["https://a.org/".into()], 0, 10)
+            .queue_urls("a.org", &["https://a.org/".into()], 0)
             .unwrap();
         store
             .set_url_state("https://a.org/", UrlState::Skipped, Some(200), 100)
             .unwrap();
-        store.schedule_host("a.org", 10, 5000).unwrap();
+        store.schedule_host("a.org", 10, 5000, 10).unwrap();
         assert_eq!(store.host("a.org").unwrap().unwrap().next_fetch, 5000);
         store
-            .queue_urls("a.org", &["https://a.org/b".into()], 1, 10)
+            .queue_urls("a.org", &["https://a.org/b".into()], 1)
             .unwrap();
-        store.schedule_host("a.org", 10, 5000).unwrap();
+        store.schedule_host("a.org", 10, 5000, 10).unwrap();
+        assert_eq!(store.host("a.org").unwrap().unwrap().next_fetch, 10);
+    }
+
+    fn site(store: &Store, paths: &[(&str, u32)]) {
+        store
+            .insert_hosts(
+                &[
+                    ("a.org".into(), 0.3),
+                    ("b.org".into(), 0.3),
+                    ("c.org".into(), 0.3),
+                ],
+                Source::Seed,
+            )
+            .unwrap();
+        store.set_host_state("a.org", HostState::Active).unwrap();
+        for (path, depth) in paths {
+            store
+                .queue_urls("a.org", &[format!("https://a.org/{path}")], *depth)
+                .unwrap();
+        }
+    }
+
+    fn refer(store: &Store, source: &str, path: &str) {
+        let url = format!("https://a.org/{path}");
+        store
+            .add_referrers(source, &HashMap::from([(url, "a.org".to_string())]))
+            .unwrap();
+    }
+
+    fn due(store: &Store, pages: u32) -> Vec<String> {
+        store
+            .due_urls("a.org", 0, pages, 10)
+            .unwrap()
+            .into_iter()
+            .map(|due| due.url.trim_start_matches("https://a.org/").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn orders_root_then_referrers_then_depth() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("z", 1), ("deep", 3), ("b", 1)]);
+        refer(&store, "b.org", "deep");
+        assert_eq!(due(&store, 10), ["", "deep", "b", "z"]);
+        assert_eq!(due(&store, 2), ["", "deep"]);
+    }
+
+    #[test]
+    fn skipped_urls_take_no_place() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("a", 1), ("b", 1), ("c", 1)]);
+        store
+            .set_url_state("https://a.org/a", UrlState::Skipped, Some(200), 0)
+            .unwrap();
+        assert_eq!(due(&store, 3), ["", "b", "c"]);
+    }
+
+    #[test]
+    fn counts_each_linking_host_once() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("a", 1), ("b", 1)]);
+        refer(&store, "b.org", "b");
+        refer(&store, "b.org", "b");
+        assert_eq!(due(&store, 2), ["", "b"]);
+        refer(&store, "b.org", "a");
+        refer(&store, "c.org", "a");
+        assert_eq!(due(&store, 2), ["", "a"]);
+        store
+            .add_referrers(
+                "b.org",
+                &HashMap::from([("https://d.org/".to_string(), "d.org".to_string())]),
+            )
+            .unwrap();
+        assert_eq!(store.counts().unwrap().urls.get("queued"), Some(&3));
+    }
+
+    #[test]
+    fn records_referrers_of_active_hosts_only() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0)]);
+        store.set_host_state("a.org", HostState::Pending).unwrap();
+        refer(&store, "b.org", "a");
+        assert_eq!(due(&store, 10), [""]);
+        store.set_host_state("a.org", HostState::Active).unwrap();
+        refer(&store, "b.org", "a");
+        assert_eq!(due(&store, 10), ["", "a"]);
+    }
+
+    #[test]
+    fn queueing_a_url_again_lowers_its_depth() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("b", 2), ("deep", 3)]);
+        store
+            .queue_urls("a.org", &["https://a.org/deep".into()], 1)
+            .unwrap();
+        assert_eq!(due(&store, 10), ["", "deep", "b"]);
+    }
+
+    #[test]
+    fn a_requeued_page_keeps_its_place() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("a", 1), ("b", 1)]);
+        store
+            .set_url_state("https://a.org/b", UrlState::Fetched, Some(200), 99)
+            .unwrap();
+        store
+            .requeue_url("https://a.org/b", "a.org", 1, 50)
+            .unwrap();
+        assert!(store.evict("a.org", 2).unwrap().is_empty());
+        assert_eq!(due(&store, 2), [""]);
+    }
+
+    #[test]
+    fn a_moved_url_keeps_its_referrers() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("a", 1), ("old", 2)]);
+        refer(&store, "b.org", "old");
+        store
+            .move_url("a.org", "https://a.org/old", "https://a.org/new", 2)
+            .unwrap();
+        store
+            .set_url_state("https://a.org/old", UrlState::Skipped, Some(301), 0)
+            .unwrap();
+        assert_eq!(due(&store, 2), ["", "new"]);
+    }
+
+    #[test]
+    fn evicts_fetched_urls_behind_the_share() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("a", 1), ("b", 1), ("c", 1)]);
+        for path in ["", "a", "b"] {
+            store
+                .set_url_state(
+                    &format!("https://a.org/{path}"),
+                    UrlState::Fetched,
+                    Some(200),
+                    99,
+                )
+                .unwrap();
+        }
+        assert!(store.evict("a.org", 3).unwrap().is_empty());
+        refer(&store, "b.org", "c");
+        assert_eq!(store.evict("a.org", 3).unwrap(), ["https://a.org/b"]);
+        assert_eq!(due(&store, 3), ["c"]);
+        assert_eq!(due(&store, 4), ["c", "b"]);
+    }
+
+    #[test]
+    fn keeps_candidates_up_to_four_shares() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("a", 1), ("b", 1), ("c", 1), ("d", 1)]);
+        store
+            .set_url_state("https://a.org/d", UrlState::Fetched, Some(200), 99)
+            .unwrap();
+        store.prune("a.org", 2).unwrap();
+        let urls = store.counts().unwrap().urls;
+        assert_eq!(
+            (urls.get("queued"), urls.get("fetched")),
+            (Some(&1), Some(&1))
+        );
+        assert_eq!(due(&store, 10), [""]);
+    }
+
+    #[test]
+    fn schedules_by_admitted_urls_only() {
+        let (_dir, store) = store();
+        site(&store, &[("", 0), ("a", 1)]);
+        store
+            .set_url_state("https://a.org/", UrlState::Fetched, Some(200), 1_000)
+            .unwrap();
+        store.schedule_host("a.org", 10, 5_000, 1).unwrap();
+        assert_eq!(store.host("a.org").unwrap().unwrap().next_fetch, 1_000);
+        store.schedule_host("a.org", 10, 5_000, 2).unwrap();
         assert_eq!(store.host("a.org").unwrap().unwrap().next_fetch, 10);
     }
 
     #[test]
-    fn page_budget_counts_every_url() {
-        let (_dir, store) = store();
-        store
-            .insert_hosts(&[("a.org".into(), 0.3)], Source::Seed)
+    fn migrates_the_first_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let first = Connection::open(&path).unwrap();
+        first.execute_batch(FIRST_SCHEMA).unwrap();
+        first
+            .execute_batch(
+                "INSERT INTO urls (url, host, depth, state) VALUES ('https://a.org/', 'a.org', 0, 'fetched');
+                 INSERT INTO urls (url, host, depth, state, next_fetch)
+                   VALUES ('https://b.org/', 'b.org', 0, 'failed', 9223372036854775807);",
+            )
             .unwrap();
-        store
-            .queue_urls("a.org", &["https://a.org/".into()], 0, 3)
+        drop(first);
+        let store = Store::open(&path).unwrap();
+        assert!(!store.has_root("b.org").unwrap());
+        assert!(store.has_root("a.org").unwrap());
+        let (version, referrers, indexes): (i64, i64, String) = store
+            .with(|c| {
+                c.query_row(
+                    "SELECT (SELECT user_version FROM pragma_user_version),
+                            (SELECT referrers FROM urls),
+                            (SELECT group_concat(name) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'urls')",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+            })
             .unwrap();
-        store
-            .set_url_state("https://a.org/", UrlState::Skipped, Some(200), 0)
-            .unwrap();
-        let urls: Vec<String> = (0..5).map(|i| format!("https://a.org/{i}")).collect();
-        assert_eq!(store.queue_urls("a.org", &urls, 1, 3).unwrap(), 2);
+        assert_eq!((version, referrers), (1, 0));
+        assert!(indexes.contains("urls_order") && !indexes.contains("urls_due"));
+        drop(store);
+        Store::open(&path).unwrap();
     }
 
     #[test]
-    fn requeue_revives_a_failed_url() {
+    fn requeue_makes_a_failed_url_due() {
         let (_dir, store) = store();
         store
             .insert_hosts(&[("a.org".into(), 0.3)], Source::Seed)
             .unwrap();
         store
-            .queue_urls("a.org", &["http://a.org/".into()], 0, 3)
+            .queue_urls("a.org", &["http://a.org/".into()], 0)
             .unwrap();
         store
             .set_url_state("http://a.org/", UrlState::Failed, None, 1_000)
             .unwrap();
         store.requeue_url("http://a.org/", "a.org", 0, 7).unwrap();
         assert_eq!(
-            store.due_urls("a.org", 7, 10).unwrap(),
+            store.due_urls("a.org", 7, 10, 10).unwrap(),
             [DueUrl {
                 url: "http://a.org/".into(),
                 depth: 0

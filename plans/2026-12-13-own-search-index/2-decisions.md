@@ -19,7 +19,7 @@ All decisions were made in conversation on 2026-12-13.
 ## Content
 
 - D8 (R6). English and German pages only, for now.
-- D9 (R6, Q5). The 500,000 best-ranked sites, a few hundred pages each, plus sites the owner or an agent adds.
+- D9 (R6, Q5). The 500,000 best-ranked sites, plus sites the owner or an agent adds, within one page budget for all sites (plans/2026-12-17-page-budget, D1).
 - D10 (R9). A one-time download of Common Crawl's host ranks seeds the ranking; no other use of a third party to run the index.
 - D11 (Q3). Fast recrawling of news and data sites is decided after the index runs.
 

@@ -35,7 +35,7 @@ Every search of the owner and of the agents depends on the large search engines,
 - R3 (U2, U6). Only models that stay loaded on the index host take part in a query.
 - R4 (U1, U2). Everything new runs on one host, the index host; SearXNG stays where it runs.
 - R5 (U1, U2). The index keeps a title and a short excerpt of each page, not its text; the best pages are fetched at query time.
-- R6 (U4). The index covers the 500,000 best-ranked English and German sites, a few hundred pages each, and every site the owner or an agent adds.
+- R6 (U4). The index covers the 500,000 best-ranked English and German sites and every site the owner or an agent adds, within one page budget for all sites (plans/2026-12-17-page-budget).
 - R7 (U5). The crawler has its own name, obeys robots.txt, limits its requests per site, and connects over IPv4 only.
 - R8 (U6). Crawling, parsing and indexing run within a limit of CPU and memory; work on the GPU yields to interactive use.
 - R9 (U1, U2). The ranking of sites starts from a list of hosts downloaded once; no other service is needed to run the index.

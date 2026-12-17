@@ -43,7 +43,7 @@ enum IndexOp { Put(Document), Delete(String), DeleteHost(String) }
 struct SearchResult { url: String, title: String, content: String, score: f32 }
 ```
 
-A host is its lower-case name, with `:port` when the URL names a port. Politeness, page budget and state are kept per host.
+A host is its lower-case name, with `:port` when the URL names a port. Politeness and state are kept per host; the page budget is shared by all hosts (plans/2026-12-17-page-budget).
 
 `rank` of a seed host: `1 / (1 + log10(position))`, with `position` its harmonic centrality position in the Common Crawl host ranks file. An added host has rank 0.5 or its seed rank, whichever is higher. A discovered host, the target of a root redirect, has the rank of the redirecting host.
 
@@ -80,7 +80,7 @@ URL:
 | Queued | network error, or 5xx other than 503 | Failed, retried after 1 day; the index keeps the page |
 | Fetched, Failed | `next_fetch <= now` | fetched again |
 
-A host's next session is at the earliest `next_fetch` of its Queued, Fetched and Failed URLs, at least `delay` after the session's last request; without such URLs, at `now + recrawl_days`.
+A host's next session is at the earliest `next_fetch` of its admitted URLs (plans/2026-12-17-page-budget), at least `delay` after the session's last request; without such URLs, at `now + recrawl_days`.
 
 Crawl session of one worker:
 
@@ -90,8 +90,8 @@ loop:
   claim host
   robots = cached robots.txt of host, refreshed after 24 h
   delay = max(config.host_delay, robots crawl-delay capped at 60 s)
-  if host has no URL: queue root of the first scheme
-  for up to session_pages URLs of host, lowest depth first, next_fetch <= now:
+  if host has no URL of depth 0: queue root of the first scheme
+  for up to session_pages admitted URLs of host, in the order of plans/2026-12-17-page-budget, next_fetch <= now:
     if robots disallows url: Skipped; continue
     turn = the host's turn
     turn more than delay away: next session at the turn; end the session
@@ -100,7 +100,7 @@ loop:
     the host's turn = delay after the response, or the end of a back-off
     page = parse(response), on a blocking thread, at most one parse per CPU
     apply URL and host transitions
-    queue same-host links while the host has fewer than pages_per_host URLs and depth < max_depth
+    queue same-host links while depth < max_depth; the host's share of page_budget: plans/2026-12-17-page-budget
     count links to other hosts in host_links
   schedule host: next session at least delay after the last request, rounded up to whole seconds
   release host
@@ -179,7 +179,7 @@ CREATE TABLE urls (
   status INTEGER,
   next_fetch INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX urls_due ON urls (host, state, depth);
+CREATE INDEX urls_due ON urls (host, state, depth); -- replaced by urls_order, plans/2026-12-17-page-budget
 
 CREATE TABLE host_links (
   source TEXT NOT NULL,
@@ -235,7 +235,7 @@ contact_url = "https://github.com/brenzi/gwundernas"
 workers = 256
 host_delay_secs = 5
 session_pages = 10
-pages_per_host = 200
+page_budget = 100000000
 max_depth = 5
 max_page_bytes = 2000000
 timeout_secs = 20
@@ -267,7 +267,7 @@ The process runs in a container whose memory and CPU limits are set by the deplo
 |---|---|
 | R1, R2 | `crawl::serves_the_api_behind_a_token`: JSON shape, 401 without the token, `lang`, `/status`, `/sites`, `/healthz` |
 | R5 | `index::stores_title_and_excerpt_but_not_body`; `index::delete_removes_a_page`; `crawl::removes_pages_that_disappear` |
-| R6 | `crawl::stops_at_the_page_limit`; `crawl::excludes_a_site_in_another_language`; `crawl::follows_a_german_alternate_of_a_french_root`; `index::finds_english_and_german_stems`; `store::page_budget_counts_every_url` |
+| R6 | `crawl::stops_at_the_page_budget`; `crawl::excludes_a_site_in_another_language`; `crawl::follows_a_german_alternate_of_a_french_root`; `index::finds_english_and_german_stems`; the tests of plans/2026-12-17-page-budget |
 | R7 | `crawl::crawls_english_pages_within_robots_txt`: robots.txt, user agent, external hosts not crawled; `crawl::waits_between_requests_to_a_host`: requests to a host at least the delay apart; `page::reads_directives_exactly_and_from_the_header`; `crawl::backs_off_when_the_root_is_unavailable`; `crawl::postpones_a_host_whose_robots_txt_fails`; `crawl::refuses_private_addresses`; `crawl::refuses_addresses_of_another_family` |
 | R9 | `seed`: the first `top` hosts are read, reversed host names restored, header skipped, rank decreasing |
 | section 2 | `store`: exclusion after consecutive failures only, `add` of an excluded host, scheduling without due URLs, requeue of a failed URL; `crawl::moves_a_redirected_root_to_its_target_host`; `crawl::removes_a_redirected_page_that_disappears`; `crawl::keeps_a_page_through_a_temporary_server_error`; `crawl::stops_when_the_indexer_stops`; `index::delete_removes_a_page` |

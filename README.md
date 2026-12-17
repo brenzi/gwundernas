@@ -96,7 +96,9 @@ engines:
 
 ## Crawler
 
-The crawler identifies itself as `gwundernas/<version> (+https://github.com/brenzi/gwundernas)`, obeys robots.txt and robots directives for the agent `gwundernas` and its crawl delay, sends one page request to a host at a time and waits at least 5 seconds after it, also for deep search, backs off on 429 and 503, fetches at most 200 URLs per site, fetches public addresses only, of the `address_family` configured, and removes pages from the index that disappear or opt out. It ignores proxy variables of the environment.
+The crawler identifies itself as `gwundernas/<version> (+https://github.com/brenzi/gwundernas)`, obeys robots.txt and robots directives for the agent `gwundernas` and its crawl delay, sends one page request to a host at a time and waits at least 5 seconds after it, also for deep search, backs off on 429 and 503, fetches public addresses only, of the `address_family` configured, and removes pages from the index that disappear or opt out. It ignores proxy variables of the environment.
+
+`page_budget` is the number of pages kept in the index and fetched again in one recrawl period, `recrawl_days`, across all sites: about the pages indexed per second, from the metrics, times 86,400 times `recrawl_days`. Each site that is not excluded receives a share in proportion to position^-½ of its host rank. Within its share, a site's home page comes first, then the pages that the most other sites link to, then the shallowest pages. Pages that are skipped, such as noindex pages, take no place, and pages that fall behind the share are removed from the index.
 
 ## Container
 
